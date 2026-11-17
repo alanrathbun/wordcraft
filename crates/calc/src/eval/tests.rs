@@ -2770,6 +2770,24 @@ fn failures_have_their_messages() {
     assert_eq!(off(3.0e-7), "no solution found near the guesses — the equations are still off by 3.0e-7 of their size; try other guesses");
 }
 
+/// A trial point the equations can't be worked out at (a curve read past its last point) is a
+/// bad trial, which the solve steps back from; the same error at the guesses is the solve's own.
+#[test]
+fn a_trial_past_the_data_is_a_bad_trial() {
+    let defs = ["x_d := [0; 1; 2; 3; 4]", "y_d := [0; 1; 4; 9; 16]"];
+    let curve = "linterp(x_d, y_d, x) == 15";
+    // From 0.5 the first full step goes to about 15, past the data's last point, 4.
+    let env = env_with(&[defs[0], defs[1], "x := 0.5"]);
+    let x = values_of(find(&env, &["x"], &[curve]).expect("solves"));
+    assert!(sig3(x[0], 3.0 + 6.0 / 7.0), "{x:?}");
+    // The equation holds: on the last segment, y = 9 + 7·(x − 3).
+    assert!((9.0 + 7.0 * (x[0] - 3.0) - 15.0).abs() <= 1e-9, "{x:?}");
+    // A guess past the data is an error of the equation, shown as it is.
+    let env = env_with(&[defs[0], defs[1], "x := 5"]);
+    let e = find(&env, &["x"], &[curve]).expect_err("the guess is outside the data");
+    assert!(e.to_string().contains("is outside x_d"), "{e}");
+}
+
 #[test]
 fn solve_counts_work() {
     let mut env = env_with(&["x := 1"]);

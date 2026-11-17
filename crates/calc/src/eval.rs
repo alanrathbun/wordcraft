@@ -688,12 +688,20 @@ fn solve_block(
         SolveKind::Find => Mode::Find,
         SolveKind::Minerr => Mode::Minerr,
     };
+    // The first call is at the guesses: an error there is the equations' own and is shown. Past
+    // it, a trial point where an equation can't be worked out (a curve read past its last point,
+    // a root of a negative number) is just a bad trial, as is one that isn't finite; only the
+    // limits on work and nesting stop the solve.
+    let mut at_guess = true;
     let mut sides = |x: &[f64]| -> Result<Vec<(f64, f64)>, CalcError> {
         cx.pass.charge(1)?;
         let trial: Vec<Data> = x.iter().zip(&guesses).map(|(&v, g)| Data::One(Val { q: Quantity::new(v, g.q.dim), t: g.t })).collect();
         let scope = Frame { names: unknowns, values: &trial, calls: fr.calls, parent: Some(fr) };
+        let first = std::mem::replace(&mut at_guess, false);
         match equation_sides(cx, &scope, equations, depth) {
+            Err(e @ (CalcError::TooMuchWork | CalcError::TooComplex)) => Err(e),
             Err(CalcError::NonFinite) => Ok(vec![(f64::NAN, f64::NAN); equations.len()]),
+            Err(_) if !first => Ok(vec![(f64::NAN, f64::NAN); equations.len()]),
             other => other,
         }
     };
