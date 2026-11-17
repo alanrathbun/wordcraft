@@ -2642,6 +2642,17 @@ fn find_two_unknowns_is_a_column_in_order() {
     assert!(sig3(yx[0], 1.0) && sig3(yx[1], 2.0), "{yx:?}");
 }
 
+/// A function called from the equations sees the document's guess, not the unknown being tried
+/// (its scope is its parameters and the document's names), as the guide says.
+#[test]
+fn a_function_in_an_equation_sees_the_guess() {
+    let mut env = env_with(&["x := 1"]);
+    run(&mut env, "h(a) := a + x").expect("defines");
+    // h(0) is the guess, 1, so x == h(0) + 3 is x == 4 (were it the unknown, x == x + 3 has none).
+    let x = values_of(find(&env, &["x"], &["x == h(0) + 3"]).expect("solves"))[0];
+    assert!(sig3(x, 4.0) && (x - 4.0).abs() <= 1e-9, "{x}");
+}
+
 #[test]
 fn missing_guess_is_asked_for() {
     let env = env_with(&["y := 1"]);
