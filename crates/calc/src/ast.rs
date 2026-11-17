@@ -234,9 +234,7 @@ pub fn defined_name(s: &Stmt) -> Option<&str> {
 }
 
 /// Every name a statement defines: one for a [`Stmt::Define`], one per name for a
-/// [`Stmt::DefineMany`], none for anything else. Recalculation will read it once it resolves
-/// solve blocks; until then only tests do.
-#[cfg_attr(not(test), expect(dead_code, reason = "read by recalculation once it resolves solve blocks"))]
+/// [`Stmt::DefineMany`], none for anything else.
 pub fn defined_names(s: &Stmt) -> Vec<&str> {
     match s {
         Stmt::Define { name, .. } => vec![name],

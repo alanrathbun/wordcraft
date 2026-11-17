@@ -22,11 +22,13 @@ use wordcraft_doc::para::OBJ;
 use wordcraft_doc::{Block, Blocks, Document, InlineObject, Paragraph, Row, Table};
 
 use crate::array::{self, Data};
-use crate::ast::keywords_used;
-use crate::eval::{MAX_PASS_STEPS, Pass, Val, check_display, check_element, run_stmt_in};
+use crate::ast::{self, keywords_used};
+use crate::eval::{MAX_PASS_STEPS, Pass, Val, check_display, check_element, run_stmt_in, unresolved};
 use crate::render::{self, MAX_SHOWN_COLS, MAX_SHOWN_ROWS, Rendered, Shown, rendered, shown_result, shows_value};
 use crate::tables;
 use crate::{CalcError, Env, Stmt, check_name, defined_name, free_names, parse};
+
+mod blocks;
 
 /// What a [`recalc`] pass did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,7 +55,9 @@ const MAX_QUOTED_VALUES: usize = 50;
 ///
 /// 1. Collects the regions in document order (paragraphs top to bottom, objects left to right,
 ///    table cells row by row), giving a fresh id to every region whose id an earlier one has.
-/// 2. Parses each region's source; a parse error defines nothing.
+/// 2. Parses each region's source; a parse error defines nothing. Finds the solve blocks
+///    (`Given`, its equations, and the `Find`/`Minerr` that ends it: the one place where the order
+///    of regions matters), each closing statement solving its block's equations.
 /// 3. The first region in document order defining a name owns it; a later one is a duplicate
 ///    error (`page_of` maps the owner's id to its page for the message), and a unit, function or
 ///    constant name is a reserved-name error. Neither defines anything.
@@ -161,14 +165,22 @@ pub fn defined_names(doc: &Document) -> Vec<(String, u64)> {
         .owners
         .iter()
         .filter(|&(name, &i)| {
-            check_name(name).is_ok()
-                && index.is_region(i)
-                && matches!(index.parsed.get(i), Some(Ok(Stmt::Define { params, .. })) if params.is_empty())
+            check_name(name).is_ok() && index.is_region(i) && index.parsed.get(i).is_some_and(|s| s.as_ref().is_ok_and(defines_variables))
         })
         .map(|(name, &i)| (name.clone(), ids.get(i).copied().unwrap_or(0)))
         .collect();
     names.sort();
     names
+}
+
+/// Whether `stmt` defines variables (each with a value to quote): `x := …` or `[a; b] := …`, not
+/// a function.
+fn defines_variables(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Define { params, .. } => params.is_empty(),
+        Stmt::DefineMany { .. } => true,
+        Stmt::Eval { .. } | Stmt::Given | Stmt::Constraint { .. } => false,
+    }
 }
 
 /// Every vector owned by a data table's column, with its table's id and the column (counted from
@@ -740,9 +752,9 @@ struct Index {
     edited: Vec<bool>,
     /// Each region's own precision.
     precision: Vec<Option<u8>>,
-    /// The name each definition defines: a region's, or a column's heading (also when the
-    /// column's values don't read).
-    names: Vec<Option<String>>,
+    /// The names each definition defines: a region's (several for `[a; b] := …`), or a column's
+    /// heading (also when the column's values don't read).
+    names: Vec<Vec<String>>,
     /// How many definitions are regions (the first ones).
     regions: usize,
     /// Each column definition (index `regions + k`): its table (index into the tables read) and
@@ -750,12 +762,17 @@ struct Index {
     columns: Vec<(usize, u32)>,
     /// Every definition, in document order.
     order: Vec<usize>,
+    /// The solve blocks among the regions, each closing statement rewritten into its solve.
+    blocks: Vec<blocks::Block>,
 }
 
 impl Index {
     fn build(regions: &[FoundRegion], ids: &[u64], tables: &[TableDefs], page_of: &dyn Fn(u64) -> Option<u32>) -> Index {
         let mut parsed: Vec<Result<Stmt, CalcError>> = regions.iter().map(|r| parse(&r.source)).collect();
-        let mut names: Vec<Option<String>> = parsed.iter().map(|s| s.as_ref().ok().and_then(defined_name).map(str::to_string)).collect();
+        // Only regions make blocks: the columns come after them.
+        let blocks = blocks::resolve(&mut parsed);
+        let mut names: Vec<Vec<String>> =
+            parsed.iter().map(|s| s.as_ref().map(|s| ast::defined_names(s).into_iter().map(str::to_string).collect()).unwrap_or_default()).collect();
         let mut columns = Vec::new();
         // Where each definition is: its paragraph's path and object, or its table's path and column.
         let mut places: Vec<(&[u32], usize, usize)> = regions.iter().enumerate().map(|(i, r)| (r.at.path.as_slice(), r.at.obj, i)).collect();
@@ -763,7 +780,7 @@ impl Index {
             for (col, name, stmt) in &defs.cols {
                 places.push((&defs.path, usize::try_from(*col).unwrap_or(usize::MAX), parsed.len()));
                 columns.push((t, *col));
-                names.push(name.clone());
+                names.push(name.iter().cloned().collect());
                 parsed.push(stmt.clone());
             }
         }
@@ -784,8 +801,8 @@ impl Index {
             };
             // A region with a parse error defines nothing; a column whose values don't read still
             // owns its heading's name.
-            let name = match names.get(i).and_then(Option::as_deref) {
-                Some(name) if !(region && own.is_some()) => name,
+            let defines = match names.get(i) {
+                Some(defines) if !defines.is_empty() && !(region && own.is_some()) => defines,
                 _ => {
                     if let Some(slot) = early.get_mut(i) {
                         *slot = own;
@@ -793,24 +810,40 @@ impl Index {
                     continue;
                 }
             };
-            let error = if let Err(e) = check_name(name) {
-                // A name refused as a unit, function or constant (a document from before it was
-                // reserved) is still owned by its first definition: that definition has failed, so
-                // every use of the name is an upstream error rather than quietly meaning the unit.
-                if matches!(e, CalcError::ReservedName(_)) {
-                    owners.entry(name.to_string()).or_insert(i);
-                }
-                Some(e)
-            } else if let Some(&owner) = owners.get(name) {
-                // A column has no page of its own to name.
-                let page = if owner < regions.len() { ids.get(owner).and_then(|&id| page_of(id)) } else { None };
-                Some(CalcError::Duplicate { name: name.to_string(), page })
-            } else {
-                owners.insert(name.to_string(), i);
-                own
-            };
+            // Each name of `[a; b] := …` on its own: the definition owns every name it can, and
+            // fails with the first that it can't.
+            let mut error = None;
+            for name in defines {
+                let refused = if let Err(e) = check_name(name) {
+                    // A name refused as a unit, function or constant (a document from before it
+                    // was reserved) is still owned by its first definition: that definition has
+                    // failed, so every use of the name is an upstream error rather than quietly
+                    // meaning the unit.
+                    if matches!(e, CalcError::ReservedName(_)) {
+                        owners.entry(name.clone()).or_insert(i);
+                    }
+                    Some(e)
+                } else if let Some(&owner) = owners.get(name) {
+                    // A column has no page of its own to name.
+                    let page = if owner < regions.len() { ids.get(owner).and_then(|&id| page_of(id)) } else { None };
+                    Some(CalcError::Duplicate { name: name.clone(), page })
+                } else {
+                    owners.insert(name.clone(), i);
+                    None
+                };
+                error = error.or(refused);
+            }
             if let Some(slot) = early.get_mut(i) {
-                *slot = error;
+                *slot = error.or(own);
+            }
+        }
+        // What breaks a block rule, unless the region has failed already. A `Find` with no block
+        // to end is one, unless the document defines `Find` itself: then it is a use of that
+        // failed definition, which the graph makes an upstream error.
+        let strays = blocks.strays.into_iter().filter(|(_, kind)| !owners.contains_key(kind.name())).map(|(i, kind)| (i, unresolved(kind)));
+        for (i, e) in blocks.errors.into_iter().chain(strays) {
+            if let Some(slot @ None) = early.get_mut(i) {
+                *slot = Some(e);
             }
         }
         // A word that is a keyword now but that a definition tries to use as a name (a document
@@ -838,7 +871,7 @@ impl Index {
         }
         let edited = regions.iter().map(|r| r.state == CalcState::EditedOutside).chain(columns.iter().map(|_| false)).collect();
         let precision = regions.iter().map(|r| r.precision).chain(columns.iter().map(|_| None)).collect();
-        let mut index = Index { parsed, early, owners, edited, precision, names, regions: regions.len(), columns, order };
+        let mut index = Index { parsed, early, owners, edited, precision, names, regions: regions.len(), columns, order, blocks: blocks.blocks };
         // A region's own display unit applies when its source names none.
         for (stmt, r) in index.parsed.iter_mut().zip(regions) {
             if let (Ok(stmt), Some(unit)) = (stmt, r.unit.as_deref().filter(|u| !u.trim().is_empty())) {
@@ -882,6 +915,61 @@ struct Node {
     pending: usize,
 }
 
+/// The dependency graph of `index`'s definitions, before evaluation: each node's outcome when it
+/// failed before running, and its edges.
+fn graph(index: &Index) -> Vec<Node> {
+    let mut nodes: Vec<Node> = index.early.iter().map(|e| Node { outcome: e.clone().map(Err), ..Node::default() }).collect();
+    // Edges run from the definition owning a name to each region using it. Only owned names
+    // count: anything else (a unit, constant, built-in, or nothing) is left for the evaluator. An
+    // owner that has already failed (a data table's column in error) is waited for by nobody.
+    for &i in &index.order {
+        let Some(Ok(stmt)) = index.parsed.get(i) else { continue };
+        // An edited region uses nothing: it fails on its own, whatever its source says. A block's
+        // `Given` and equations use nothing either: their names are its closing region's.
+        if nodes.get(i).is_none_or(|n| n.outcome.is_some())
+            || index.edited.get(i).copied().unwrap_or(false)
+            || matches!(stmt, Stmt::Given | Stmt::Constraint { .. })
+        {
+            continue;
+        }
+        for name in free_names(stmt) {
+            if let Some(&owner) = index.owners.get(&name) {
+                depend(&mut nodes, i, owner);
+            }
+        }
+    }
+    // A block's closing region depends on each region of the block, so a failed or edited one
+    // fails it; and on the document's own (failed) definition of `Find` or `Minerr`, if any, which
+    // its call means instead.
+    for block in &index.blocks {
+        let c = block.closing;
+        if nodes.get(c).is_none_or(|n| n.outcome.is_some()) || index.edited.get(c).copied().unwrap_or(false) {
+            continue;
+        }
+        for &m in &block.members {
+            depend(&mut nodes, c, m);
+        }
+        if let Some(&owner) = index.owners.get(block.kind.name()) {
+            depend(&mut nodes, c, owner);
+        }
+    }
+    nodes
+}
+
+/// Make region `i` depend on definition `on`: it waits for it, unless `on` has failed already.
+fn depend(nodes: &mut [Node], i: usize, on: usize) {
+    let waits = nodes.get(on).is_some_and(|o| o.outcome.is_none());
+    if waits && let Some(o) = nodes.get_mut(on) {
+        o.users.push(i);
+    }
+    if let Some(node) = nodes.get_mut(i) {
+        node.deps.push(on);
+        if waits {
+            node.pending += 1;
+        }
+    }
+}
+
 /// Evaluate every region in dependency order: the environment of defined names, each region's
 /// outcome, and which regions failed.
 ///
@@ -889,61 +977,32 @@ struct Node {
 /// error like any other, so its name is defined by nothing and every use of it is an upstream
 /// error (nothing is defined unless the whole statement succeeds).
 fn evaluate(index: &Index, settings: &CalcSettings) -> (Env, Vec<Outcome>, Vec<bool>) {
-    let mut nodes: Vec<Node> = index.early.iter().map(|e| Node { outcome: e.clone().map(Err), ..Node::default() }).collect();
-    // Edges run from the definition owning a name to each region using it. Only owned names
-    // count: anything else (a unit, constant, built-in, or nothing) is left for the evaluator. An
-    // owner that has already failed (a data table's column in error) is waited for by nobody.
-    for &i in &index.order {
-        let Some(Ok(stmt)) = index.parsed.get(i) else { continue };
-        // An edited region uses nothing: it fails on its own, whatever its source says.
-        if nodes.get(i).is_none_or(|n| n.outcome.is_some()) || index.edited.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        for name in free_names(stmt) {
-            let Some(&owner) = index.owners.get(&name) else { continue };
-            let waits = nodes.get(owner).is_some_and(|o| o.outcome.is_none());
-            if waits && let Some(o) = nodes.get_mut(owner) {
-                o.users.push(i);
-            }
-            if let Some(node) = nodes.get_mut(i) {
-                node.deps.push(owner);
-                if waits {
-                    node.pending += 1;
-                }
-            }
-        }
-    }
+    let mut nodes = graph(index);
     let mut env = Env::new();
     env.set_g_is_gravity(settings.g == wordcraft_doc::calc::GMeans::Gravity);
     env.set_origin(settings.origin);
     env.set_display(unit_system(settings), Precision::new(settings.precision));
     // One budget for the whole pass: a hostile document errors instead of taking seconds.
     let pass = Pass::new(MAX_PASS_STEPS);
-    // Record that definition `i` failed: using its name is then an upstream error.
+    // Record that definition `i` failed: using any name it owns is then an upstream error.
     let fail = |env: &mut Env, node: &mut Node, i: usize| {
         node.failed = true;
-        if let Some(Some(name)) = index.names.get(i)
-            && index.owners.get(name) == Some(&i)
-        {
-            env.mark_failed(name);
+        for name in index.names.get(i).into_iter().flatten() {
+            if index.owners.get(name) == Some(&i) {
+                env.mark_failed(name);
+            }
         }
     };
     // A data table's column whose values don't read, but which owns its name, has failed already.
+    // So has a region with an error found before running (its name is a unit, function or
+    // constant, it uses a word that another definition tries to name, or it breaks a block rule):
+    // using a name it owns is an upstream error, and a block it is part of fails.
     for (i, node) in nodes.iter_mut().enumerate() {
         if node.outcome.is_none() {
             continue;
         }
-        if !index.is_region(i) {
-            node.table = true;
-            fail(&mut env, node, i);
-        } else if let Some(Some(name)) = index.names.get(i)
-            && index.owners.get(name) == Some(&i)
-        {
-            // A region that owns its name but failed before running (its name is a unit, function or
-            // constant, or it uses a word that another definition tries to name): using its name is
-            // an upstream error.
-            fail(&mut env, node, i);
-        }
+        node.table = !index.is_region(i);
+        fail(&mut env, node, i);
     }
     // Kahn's algorithm, in document order among the ready definitions.
     let mut ready: VecDeque<usize> =
@@ -997,12 +1056,10 @@ fn evaluate(index: &Index, settings: &CalcSettings) -> (Env, Vec<Outcome>, Vec<b
                 continue;
             }
             members.sort_unstable();
-            let mut names: Vec<&str> = members
-                .iter()
-                .filter_map(|&v| index.parsed.get(v).and_then(|s| s.as_ref().ok()).and_then(defined_name))
-                .take(MAX_CYCLE_NAMES)
-                .collect();
-            if members.len() > MAX_CYCLE_NAMES {
+            // Every name the members define (`[a; b] := …` defines several).
+            let mut all = members.iter().flat_map(|&v| index.parsed.get(v).and_then(|s| s.as_ref().ok()).map(ast::defined_names).unwrap_or_default());
+            let mut names: Vec<&str> = all.by_ref().take(MAX_CYCLE_NAMES).collect();
+            if all.next().is_some() {
                 names.push("…");
             }
             let message = names.join(", ");
@@ -1187,9 +1244,10 @@ fn format_elements(
 /// value, its unit doesn't fit, or its index is outside the value.
 fn field_result(f: &FoundField, index: &Index, env: &Env, failed: &[bool], settings: &CalcSettings) -> String {
     let spec = &f.spec;
-    let valid = index.owners.get(&spec.name).is_some_and(|&i| {
-        !failed.get(i).copied().unwrap_or(true) && matches!(index.parsed.get(i), Some(Ok(Stmt::Define { params, .. })) if params.is_empty())
-    });
+    let valid = index
+        .owners
+        .get(&spec.name)
+        .is_some_and(|&i| !failed.get(i).copied().unwrap_or(true) && index.parsed.get(i).is_some_and(|s| s.as_ref().is_ok_and(defines_variables)));
     let data = match (env.data(&spec.name), spec.index) {
         _ if !valid => None,
         (Some(Data::Grid(g)), Some(at)) => array::element_at(g, env.origin(), at).map(|v| Cow::Owned(Data::One(v))),

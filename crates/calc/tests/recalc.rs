@@ -247,6 +247,12 @@ fn a_name_refused_as_a_unit_function_or_constant_fails_its_uses() {
         // A function's name, the same way: the use points at the failed definition.
         ("slope := 0.02", "y := slope·100 ft =", "slope"),
         ("max := 10", "y := max(1, 2) =", "max"),
+        // The solver's words, the same way: a use is never a solve.
+        ("Find := 1", "y := Find(x) =", "Find"),
+        ("Find := 1", "Find(x) =", "Find"),
+        ("Minerr := 1", "y := 2·Minerr(x) =", "Minerr"),
+        ("Given := 1", "y := Given + 1 =", "Given"),
+        ("root := 2", "y := root(x^2 − 2, x) =", "root"),
     ];
     for &(define, using, name) in cases {
         for sources in [[define, using], [using, define]] {
@@ -261,6 +267,10 @@ fn a_name_refused_as_a_unit_function_or_constant_fails_its_uses() {
             assert_eq!(report.errors, 2, "{sources:?}");
         }
     }
+    // A block's result too, when the document defines its Find.
+    let mut d = doc_with(&["Find := 1", "x := 1", "Given", "x^2 == 2", "x_s := Find(x) ="]);
+    recalc(&mut d, &no_page);
+    assert_eq!(region(&d, 5).0.state, err(CalcError::Upstream));
     // The name stays refused, and is no variable to quote.
     let d = doc_with(&["day := 7", "x := 2·day"]);
     assert_eq!(check_new_name(&d, "day", None), Err(CalcError::ReservedName("day".into())));
@@ -2298,4 +2308,329 @@ fn si_results_spell_units() {
 #[test]
 fn percent_displays_upright_as_a_unit() {
     assert_eq!(render::display("x := 5 %", None, &CalcState::Fresh), "x≔5 \"%\"");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Solve blocks
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `a` agrees with Mathcad's `b` to three significant figures: `|a − b| ≤ 0.5·10^(⌊log10|b|⌋ − 2)`.
+/// The crate's own `sig3` is test-only and so out of reach of an integration test: this is it.
+fn sig3(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 0.5 * 10f64.powi(b.abs().log10().floor() as i32 - 2)
+}
+
+/// A document of `sources` (one region per paragraph, ids from 1) recalculated at full precision.
+fn solved_doc(sources: &[&str]) -> Document {
+    let mut d = doc_with(sources);
+    d.calc_settings = Some(CalcSettings { precision: 15, ..CalcSettings::default() });
+    recalc(&mut d, &no_page);
+    d
+}
+
+/// The number region `id` shows (its text after the last `=`, before any unit), with an exponent
+/// `×〖10〗^(…)` read as one.
+fn shown_number(d: &Document, id: u64) -> f64 {
+    let (r, linear, _) = region(d, id);
+    assert_eq!(r.state, CalcState::Fresh, "region {id}: {linear}");
+    let result = linear.rsplit('=').next().unwrap_or_default();
+    let number = result.split(" \"").next().unwrap_or_default();
+    let plain: String = number.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '×' | '^')).collect();
+    let value = match plain.split_once("×10^") {
+        Some((mantissa, exp)) => format!("{mantissa}e{exp}"),
+        None => plain,
+    };
+    value.parse().unwrap_or_else(|e| panic!("region {id} shows {linear:?}: {e}"))
+}
+
+/// A region that shows nothing: current, with no `=` result after it (an equation's own `==` aside).
+fn shows_nothing(d: &Document, id: u64) {
+    let (r, linear, _) = region(d, id);
+    assert_eq!(r.state, CalcState::Fresh, "region {id}: {linear}");
+    assert!(!linear.replace("==", "").contains('='), "region {id}: {linear}");
+}
+
+fn syntax(message: &str) -> CalcState {
+    err(CalcError::Syntax(message.into()))
+}
+
+#[test]
+fn simple_block() {
+    for closing in ["x_s := Find(x) =", "Find(x) ="] {
+        let d = solved_doc(&["x := 1", "Given", "x^2 == 2", closing]);
+        let x = shown_number(&d, 4);
+        assert!(sig3(x, 2f64.sqrt()), "{closing}: {x}");
+        // The equation holds at the answer.
+        assert!((x * x - 2.0).abs() <= 1e-9, "{closing}: {x}");
+        shows_nothing(&d, 2);
+        shows_nothing(&d, 3);
+        assert_eq!(region(&d, 2).1, "Given");
+        assert!(region(&d, 4).1.contains("Find(x)"), "{}", region(&d, 4).1);
+    }
+}
+
+const UNCLOSED: &str = "this Given has no Find or Minerr below it to end its block";
+const NEEDS_GIVEN: &str = "an equation needs a Given above it";
+const ONLY_EQUATIONS: &str = "only equations (a == b) can go between Given and Find";
+const NESTED_GIVEN: &str = "a Given can't go inside another block — end the first one with Find or Minerr";
+
+#[test]
+fn block_errors() {
+    // An unclosed Given.
+    let d = solved_doc(&["x := 1", "Given", "x^2 == 2"]);
+    assert_eq!(region(&d, 2).0.state, syntax(UNCLOSED));
+    // A stray Find, in each form that would end a block.
+    for (stray, using) in [
+        ("x_s := Find(x)", "y := x_s + 1 ="),
+        ("f(a) := Find(x)", "y := f(2) ="),
+        ("[a; b] := Minerr(x, x)", "y := a + 1 ="),
+        ("Find(x) =", "y := 1 ="),
+    ] {
+        let d = solved_doc(&["x := 1", stray, using]);
+        let kind = if stray.contains("Find") { "Find" } else { "Minerr" };
+        assert_eq!(region(&d, 2).0.state, syntax(&format!("{kind} must end a Given block")), "{stray}");
+        if !stray.starts_with("Find") {
+            assert_eq!(region(&d, 3).0.state, err(CalcError::Upstream), "{stray}");
+        }
+    }
+    // An equation with no Given above it, and the Find after it.
+    let d = solved_doc(&["x := 1", "x^2 == 2", "x_s := Find(x)", "y := x_s + 1 ="]);
+    assert_eq!(region(&d, 2).0.state, syntax(NEEDS_GIVEN));
+    assert_eq!(region(&d, 3).0.state, syntax("Find must end a Given block"));
+    assert_eq!(region(&d, 4).0.state, err(CalcError::Upstream));
+    // A definition inside a block, a second Given, or an unknown that isn't a name: the block's
+    // result fails, and so does every use of it.
+    for (inside, closing, at, message) in [
+        ("y := 2", "x_s := Find(x)", 4, ONLY_EQUATIONS),
+        ("x =", "x_s := Find(x)", 4, ONLY_EQUATIONS),
+        ("Given", "x_s := Find(x)", 4, NESTED_GIVEN),
+        ("x == 1.5", "x_s := Find(2·x)", 5, "Find's arguments are the unknowns, like Find(x, y)"),
+        ("x == 1.5", "x_s := Minerr()", 5, "Minerr's arguments are the unknowns, like Minerr(x, y)"),
+    ] {
+        let d = solved_doc(&["x := 1", "Given", "x^2 == 2", inside, closing, "z := x_s + 1 ="]);
+        assert_eq!(region(&d, at).0.state, syntax(message), "{inside} / {closing}");
+        if at == 4 {
+            assert_eq!(region(&d, 5).0.state, err(CalcError::Upstream), "{inside}");
+        }
+        assert_eq!(region(&d, 6).0.state, err(CalcError::Upstream), "{inside} / {closing}");
+        shows_nothing(&d, 2);
+        shows_nothing(&d, 3);
+    }
+    // After a block, a new one may start.
+    let d = solved_doc(&["x := 1", "Given", "x^2 == 4", "x_a := Find(x) =", "Given", "x^2 == 9", "x_b := Find(x) ="]);
+    let (a, b) = (shown_number(&d, 4), shown_number(&d, 7));
+    assert!(sig3(a, 2.0) && sig3(b, 3.0), "{a}, {b}");
+    assert!((a * a - 4.0).abs() <= 1e-9 && (b * b - 9.0).abs() <= 1e-9, "{a}, {b}");
+}
+
+#[test]
+fn deleted_given() {
+    let mut d = Document::new();
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "me", "2026-11-17T00:00:00Z"));
+    let deleted = CharProps { del: Some(0), ..Default::default() };
+    d.body = vec![
+        para_block(para(vec![calc_eq(1, "x := 1")])),
+        para_block(para_with(vec![calc_eq(2, "Given")], &deleted)),
+        para_block(para(vec![calc_eq(3, "x^2 == 2")])),
+        para_block(para(vec![calc_eq(4, "x^2 == 2")])),
+        para_block(para(vec![calc_eq(5, "x_s := Find(x)")])),
+        para_block(para(vec![calc_eq(6, "x^2 == a")])),
+        para_block(para(vec![calc_eq(7, "f(a) := Find(x)")])),
+        para_block(para(vec![calc_eq(8, "f(2) =")])),
+    ];
+    recalc(&mut d, &no_page);
+    assert_eq!(region(&d, 3).0.state, syntax(NEEDS_GIVEN));
+    assert_eq!(region(&d, 4).0.state, syntax(NEEDS_GIVEN));
+    assert_eq!(region(&d, 5).0.state, syntax("Find must end a Given block"));
+    // A block used as a function too: never defined, so its use is upstream.
+    assert_eq!(region(&d, 6).0.state, syntax(NEEDS_GIVEN));
+    assert_eq!(region(&d, 7).0.state, syntax("Find must end a Given block"));
+    assert_eq!(region(&d, 8).0.state, err(CalcError::Upstream));
+    // The deleted Given is left as it was.
+    assert_eq!(region(&d, 2).0.state, CalcState::Fresh);
+    // A deleted Given inside a live block is no second Given, and a deleted equation joins nothing.
+    let mut d = Document::new();
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "me", "2026-11-17T00:00:00Z"));
+    d.body = vec![
+        para_block(para(vec![calc_eq(1, "x := 1")])),
+        para_block(para(vec![calc_eq(2, "Given")])),
+        para_block(para_with(vec![calc_eq(3, "Given")], &deleted)),
+        para_block(para_with(vec![calc_eq(4, "x^2 == 9")], &deleted)),
+        para_block(para(vec![calc_eq(5, "x^2 == 2")])),
+        para_block(para(vec![calc_eq(6, "x_s := Find(x)")])),
+        para_block(para(vec![calc_eq(7, "x_s =")])),
+    ];
+    d.calc_settings = Some(CalcSettings { precision: 15, ..CalcSettings::default() });
+    recalc(&mut d, &no_page);
+    let x = shown_number(&d, 7);
+    assert!(sig3(x, 2f64.sqrt()) && (x * x - 2.0).abs() <= 1e-9, "{x}");
+}
+
+#[test]
+fn guess_shows_guess() {
+    let d = solved_doc(&["f := 0.02", "Given", "f^2 == 0.0009", "f_D := Find(f) =", "f =", "f_D ="]);
+    let f_d = shown_number(&d, 4);
+    assert!(sig3(f_d, 0.03), "{f_d}");
+    assert!((f_d * f_d - 0.0009).abs() <= 1e-9 * 0.0009, "{f_d}");
+    assert_eq!(shown_number(&d, 5), 0.02);
+    assert!(sig3(shown_number(&d, 6), 0.03));
+}
+
+#[test]
+fn define_many_block() {
+    let d = solved_doc(&["x := 1", "y := 1", "Given", "x + y == 3", "x − y == 1", "[a; b] := Find(x, y)", "a =", "b =", "c := a·b ="]);
+    let (a, b) = (shown_number(&d, 7), shown_number(&d, 8));
+    assert!(sig3(a, 2.0) && sig3(b, 1.0), "{a}, {b}");
+    // Both equations hold.
+    assert!((a + b - 3.0).abs() <= 1e-9 && (a - b - 1.0).abs() <= 1e-9, "{a}, {b}");
+    assert!(sig3(shown_number(&d, 9), 2.0));
+    // Each name is a variable to quote.
+    let names: Vec<String> = defined_names(&d).into_iter().map(|(n, _)| n).collect();
+    assert!(names.contains(&"a".to_string()) && names.contains(&"b".to_string()), "{names:?}");
+    // A second definition of one of them is a duplicate, in either order.
+    let d = solved_doc(&["x := 1", "y := 1", "Given", "x + y == 3", "x − y == 1", "[a; b] := Find(x, y)", "a := 5"]);
+    assert_eq!(region(&d, 7).0.state, err(CalcError::Duplicate { name: "a".into(), page: None }));
+    let d = solved_doc(&["b := 5", "x := 1", "y := 1", "Given", "x + y == 3", "x − y == 1", "[a; b] := Find(x, y)", "a ="]);
+    assert_eq!(region(&d, 7).0.state, err(CalcError::Duplicate { name: "b".into(), page: None }));
+    // The failed definition still owns `a`: its use is upstream, not undefined.
+    assert_eq!(region(&d, 8).0.state, err(CalcError::Upstream));
+    // A cycle names each of them.
+    let d = solved_doc(&["[a; b] := [c; 1]", "c := a + 1"]);
+    assert_eq!(region(&d, 1).0.state, err(CalcError::Circular("a, b, c".into())));
+}
+
+#[test]
+fn edited_member() {
+    let mut d = doc_with(&["x := 1", "Given", "x^2 == 2", "x_s := Find(x) =", "x_s + 1 ="]);
+    edit_region(&mut d, 3, |c, linear| {
+        *linear = "x^2=3".into();
+        c.state = CalcState::EditedOutside;
+    });
+    recalc(&mut d, &no_page);
+    assert_eq!(region(&d, 3).0.state, CalcState::EditedOutside);
+    assert_eq!(region(&d, 4).0.state, err(CalcError::UpstreamEdited));
+    assert_eq!(region(&d, 5).0.state, err(CalcError::UpstreamEdited));
+    // So does an edited Given.
+    let mut d = doc_with(&["x := 1", "Given", "x^2 == 2", "x_s := Find(x) ="]);
+    edit_region(&mut d, 2, |c, _| c.state = CalcState::EditedOutside);
+    recalc(&mut d, &no_page);
+    assert_eq!(region(&d, 4).0.state, err(CalcError::UpstreamEdited));
+}
+
+#[test]
+fn minerr_document() {
+    let d = solved_doc(&["x := 0", "Given", "x == 1", "x == 3", "x_m := Minerr(x) ="]);
+    // The closest fit to both equations: their errors are equal and opposite.
+    let x = shown_number(&d, 5);
+    assert!((x - 2.0).abs() <= 1e-9, "{x}");
+    assert!(((x - 1.0) + (x - 3.0)).abs() <= 1e-9, "{x}");
+    shows_nothing(&d, 3);
+    shows_nothing(&d, 4);
+}
+
+/// `Fluid Flow Analysis - 3 Reservoir Problem.xmcd`: three reservoirs joined at one point.
+#[test]
+#[allow(clippy::excessive_precision, reason = "Mathcad's saved results are transcribed with all their digits")]
+fn three_reservoir_document() {
+    let d = solved_doc(&[
+        "z_1 := 838 ft",
+        "z_3 := 850 ft",
+        "z_4 := 805 ft",
+        "f_p := 0.03",
+        "L_12 := 800 ft",
+        "L_24 := 600 ft",
+        "L_23 := 700 ft",
+        "d_12 := 1 ft",
+        "d_24 := 1.2 ft",
+        "d_23 := 2.1 ft",
+        "A_12 := π·d_12^2/4",
+        "A_24 := π·d_24^2/4",
+        "A_23 := π·d_23^2/4",
+        "V_12 := 3 ft/sec",
+        "V_23 := 5 ft/sec",
+        "V_24 := 5 ft/sec",
+        "Given",
+        "z_1 − f_p·L_12/d_12·V_12·|V_12|/(2·g_0) − f_p·L_24/d_24·V_24·|V_24|/(2·g_0) == z_4",
+        "z_1 − f_p·L_12/d_12·V_12·|V_12|/(2·g_0) + f_p·L_23/d_23·V_23·|V_23|/(2·g_0) == z_3",
+        "A_12·V_12 + A_23·V_23 == A_24·V_24",
+        "[V_12s; V_23s; V_24s] := Find(V_12, V_23, V_24)",
+        "A_12·V_12s = ? gpm",
+        "A_24·V_24s = ? gpm",
+        "A_23·V_23s = ? gpm",
+        // Each equation, its two sides subtracted at the answer.
+        "z_1 − f_p·L_12/d_12·V_12s·|V_12s|/(2·g_0) − f_p·L_24/d_24·V_24s·|V_24s|/(2·g_0) − z_4 = ? ft",
+        "z_1 − f_p·L_12/d_12·V_12s·|V_12s|/(2·g_0) + f_p·L_23/d_23·V_23s·|V_23s|/(2·g_0) − z_3 = ? ft",
+        "A_12·V_12s + A_23·V_23s − A_24·V_24s = ? gpm",
+        "V_12 = ? ft/sec",
+    ]);
+    // Mathcad's saved results.
+    let (q12, q24, q23) = (shown_number(&d, 22), shown_number(&d, 23), shown_number(&d, 24));
+    assert!(sig3(q12, -1589.5412631603367), "{q12}");
+    assert!(sig3(q24, 6697.8072260949511), "{q24}");
+    assert!(sig3(q23, 8287.3484892554116), "{q23}");
+    for id in [25, 26] {
+        assert!(shown_number(&d, id).abs() <= 1e-9 * 838.0, "equation {id}: {}", shown_number(&d, id));
+    }
+    assert!(shown_number(&d, 27).abs() <= 1e-9 * q23.abs(), "{}", shown_number(&d, 27));
+    // The guess is still the guess.
+    assert_eq!(shown_number(&d, 28), 3.0);
+}
+
+/// `Mathcad Verification Simple Pump Model.xmcd`: a pump's curve against the system's, with the
+/// Colebrook friction factor as a block used as a function inside the block that finds the
+/// operating point.
+#[test]
+#[allow(clippy::excessive_precision, reason = "Mathcad's saved results are transcribed with all their digits")]
+fn pump_operating_point() {
+    let d = solved_doc(&[
+        "ρ_w := 999.106 kg/m^3",
+        "μ_w := 0.00113 Pa·sec",
+        "D_1 := 7.981 in",
+        "D_2 := 7.981 in",
+        "A_1 := π·D_1^2/4",
+        "A_2 := π·D_2^2/4",
+        "L_1 := 100 m",
+        "L_2 := 200 m",
+        "ε := 0.00004572 m",
+        "K_1 := 2.8 + 0.5 + 0.2",
+        "K_2 := 2.8 + 1.0 + 2·0.2",
+        "z_1 := 10 m",
+        "z_2 := 30 m",
+        "g_c := 32.174 ft/sec^2",
+        "flowrate := [0; 1000; 2000; 3000; 3500; 4000] gpm",
+        "head := [230; 228.5; 221; 200.5; 183.5; 157] ft",
+        "Head_pump(Q) := interp(cspline(flowrate, head), flowrate, head, Q)",
+        "Rn(V, D) := D·V·ρ_w/μ_w",
+        "f_t := 0.1",
+        "Given",
+        "1/√f_t == −2·log(ε_r/3.7 + 2.51/(R·√f_t))",
+        "f_turb(R, ε_r) := Find(f_t)",
+        "f_lam(R) := 64/R",
+        "friction(R, ε_r) := f_turb(R, ε_r) if R > 2300, f_lam(R) otherwise",
+        "h_L(Q) := friction(Rn(Q/A_2, D_2), ε/D_2)·L_2/D_2·(Q/A_2)^2/(2·g_c) + friction(Rn(Q/A_1, D_1), ε/D_1)·L_1/D_1·(Q/A_1)^2/(2·g_c)",
+        "h_1(Q) := K_1·(Q/A_1)^2/(2·g_c)",
+        "h_2(Q) := K_2·(Q/A_2)^2/(2·g_c)",
+        "Head_sys(Q) := z_2 − z_1 + h_L(Q) + h_1(Q) + h_2(Q)",
+        "Q := 1000 gpm",
+        "Given",
+        "Head_pump(Q) == Head_sys(Q)",
+        "Q_op := Find(Q)",
+        "Q_op = ? gpm",
+        "Head_pump(Q_op) = ? ft",
+        "friction(Rn(Q_op/A_1, D_1), ε/D_1) =",
+        "h_1(Q_op) = ? ft",
+        // The equation, its two sides subtracted at the answer.
+        "Head_pump(Q_op) − Head_sys(Q_op) = ? ft",
+    ]);
+    // Mathcad's saved results.
+    let q = shown_number(&d, 33);
+    assert!(sig3(q, 2726.5945130250111), "{q}");
+    let head = shown_number(&d, 34);
+    assert!(sig3(head, 207.60972913844549), "{head}");
+    let f = shown_number(&d, 35);
+    assert!(sig3(f, 0.014988971068715593), "{f}");
+    let h1 = shown_number(&d, 36);
+    assert!(sig3(h1, 16.631219949906445), "{h1}");
+    let off = shown_number(&d, 37);
+    assert!(off.abs() <= 1e-9 * head, "{off}");
 }

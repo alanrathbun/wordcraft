@@ -393,7 +393,7 @@ fn plural(n: usize, word: &str) -> String {
 }
 
 /// A `Find` or `Minerr` that no `Given` block above it solves.
-fn unresolved(kind: SolveKind) -> CalcError {
+pub(crate) fn unresolved(kind: SolveKind) -> CalcError {
     CalcError::Syntax(format!("{} must end a Given block", kind.name()))
 }
 
