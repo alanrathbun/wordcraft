@@ -161,7 +161,7 @@ fn step_cap_counts_every_unknown() {
         Ok(vec![((1.0 / x[0]).sin() + x[1] * x[2], 2.0), (x[1].cos() * (1.0 / x[2]).sin(), 3.0)])
     };
     let out = solve(Mode::Minerr, &[0.01, 1.0, 0.02], &mut eq);
-    assert!(out.is_ok(), "{out:?}");
+    assert_eq!(out, Ok(Err(Failure::NotConverged { steps: MAX_SOLVE_STEPS })));
     assert!(calls <= (u64::from(MAX_SOLVE_STEPS) + 1) * 4, "{calls} calls");
 }
 
@@ -173,4 +173,56 @@ fn eq_error_stops() {
         if calls == 3 { Err(CalcError::TooMuchWork) } else { Ok(vec![(x[0] * x[0], 2.0)]) }
     };
     assert_eq!(solve(Mode::Find, &[1.0], &mut eq).unwrap_err(), CalcError::TooMuchWork);
+}
+
+#[test]
+fn find_scale_ignores_points_passed_through() {
+    // A narrow bump of height 1e4 sits at 1/1.001, on the way from the guess to the root at 1. The
+    // sides must be judged against the guess and the final point, not against the bump: a result
+    // that is off by 3e-8 of 1 doesn't hold.
+    let bump = |x: f64| 1e4 * (-((x - 1.0 / 1.001) / 1e-5).powi(2)).exp();
+    let mut eq = one(|x| (x + bump(x), 1.0 + bump(x)));
+    let out = solve(Mode::Find, &[0.0], &mut eq);
+    match out {
+        Ok(Ok(s)) => {
+            assert!((s.x[0] - 1.0).abs() <= 1e-9, "{}", s.x[0]);
+            assert_holds(&mut eq, &s.x);
+        }
+        Ok(Err(Failure::NoSolution { worst })) => assert!(worst > HOLDS, "{worst}"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn minerr_small_quantities() {
+    // Residuals of 1e-12 SI are as real as residuals of 1.
+    let s = solved(Mode::Minerr, &[1e-12], |x: &[f64]| Ok(vec![(x[0], 2e-12), (x[0], 4e-12)]));
+    assert!((s.x[0] - 3e-12).abs() <= 1e-9 * 3e-12, "{}", s.x[0]);
+
+    let s = solved(Mode::Minerr, &[1e-12], one(|x| (x, 2e-12)));
+    assert!((s.x[0] - 2e-12).abs() <= 1e-9 * 2e-12, "{}", s.x[0]);
+
+    let s = solved(Mode::Minerr, &[1e-6], one(|x| (x * x, 2e-12)));
+    let want = 2e-12f64.sqrt();
+    assert!((s.x[0] - want).abs() <= 1e-9 * want, "{}", s.x[0]);
+}
+
+#[test]
+fn non_finite_at_the_guess() {
+    for mode in [Mode::Find, Mode::Minerr] {
+        // 1/x is infinite at 0.
+        let out = solve(mode, &[0.0], &mut one(|x| (1.0 / x, 2.0)));
+        assert_eq!(out, Ok(Err(Failure::NonFinite)), "{mode:?}");
+        let out = solve(mode, &[1.0], &mut one(|x| (x, f64::NAN)));
+        assert_eq!(out, Ok(Err(Failure::NonFinite)), "{mode:?}");
+    }
+}
+
+#[test]
+fn non_finite_where_the_jacobian_is_measured() {
+    // Finite at the guess, NaN just above it.
+    for mode in [Mode::Find, Mode::Minerr] {
+        let out = solve(mode, &[1.0], &mut one(|x| (if x > 1.0 { f64::NAN } else { x }, 3.0)));
+        assert_eq!(out, Ok(Err(Failure::NonFinite)), "{mode:?}");
+    }
 }

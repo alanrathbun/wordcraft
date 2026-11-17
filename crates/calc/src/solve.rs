@@ -32,16 +32,21 @@ pub(crate) enum Failure {
     NoSolution { worst: f64 },
     /// Hit MAX_SOLVE_STEPS.
     NotConverged { steps: u32 },
+    /// An equation isn't a finite number at the guess, or near it where the Jacobian is measured, so
+    /// the solve can't go on (Find and Minerr alike).
+    NonFinite,
 }
 
 /// The step limit and the "holds" tolerance; the guide states both.
 pub(crate) const MAX_SOLVE_STEPS: u32 = 200;
 pub(crate) const HOLDS: f64 = 1e-10;
 
-/// The damping before the first step, and the point past which no damping can help.
+/// The damping before the first step, and the point past which no damping can help. Damping is
+/// relative: the added diagonal is this times the largest diagonal entry of `JᵀJ`, so the solve
+/// behaves the same whatever the magnitude of the quantities (Minerr's residuals are raw SI).
 const LAMBDA_START: f64 = 1e-3;
 const LAMBDA_STUCK: f64 = 1e16;
-/// A gradient this small (in scaled unknowns and residuals) is a stationary point.
+/// A gradient this small relative to `‖J‖·‖r‖` is a stationary point.
 const GRADIENT_FLAT: f64 = 1e-15;
 /// A step this small, relative to the unknowns, has reached the limit of double precision.
 const STEP_TINY: f64 = 1e-15;
@@ -51,33 +56,36 @@ const DIFF_STEP: f64 = 1.490_116_119_384_765_6e-8;
 /// One equation's two sides at some point.
 type Sides = Vec<(f64, f64)>;
 
-/// How the residuals are scaled and which sides have been seen, so the scale only grows.
+/// How the residuals are scaled: by the larger of each equation's sides at the guess and at the
+/// current point (1 if all are 0), so the scale tracks the iterate and the guess, never a point
+/// passed through on the way.
 struct Scales {
     mode: Mode,
-    /// The largest |side| of each equation at the guess and at every accepted point.
-    seen: Vec<f64>,
+    /// The largest |side| of each equation at the guess.
+    first: Vec<f64>,
+    /// The largest |side| of each equation at the current point.
+    current: Vec<f64>,
 }
 
 impl Scales {
     fn new(mode: Mode, sides: &Sides) -> Scales {
-        let seen = sides.iter().map(|&(l, r)| l.abs().max(r.abs())).collect();
-        Scales { mode, seen }
+        let first: Vec<f64> = sides.iter().map(|&(l, r)| l.abs().max(r.abs())).collect();
+        Scales { mode, current: first.clone(), first }
     }
 
+    /// Moves the current point to the one where the sides are `sides`.
     fn note(&mut self, sides: &Sides) {
-        for (seen, &(l, r)) in self.seen.iter_mut().zip(sides) {
-            *seen = seen.max(l.abs()).max(r.abs());
-        }
+        self.current = sides.iter().map(|&(l, r)| l.abs().max(r.abs())).collect();
     }
 
     /// Equation `i`'s scale: Find divides by it; Minerr works on the raw difference.
     fn of(&self, i: usize) -> f64 {
         match self.mode {
             Mode::Minerr => 1.0,
-            Mode::Find => match self.seen.get(i) {
-                Some(&s) if s > 0.0 => s,
-                _ => 1.0,
-            },
+            Mode::Find => {
+                let scale = self.first.get(i).copied().unwrap_or(0.0).max(self.current.get(i).copied().unwrap_or(0.0));
+                if scale > 0.0 { scale } else { 1.0 }
+            }
         }
     }
 
@@ -98,7 +106,7 @@ pub(crate) fn solve(
     eq: &mut dyn FnMut(&[f64]) -> Result<Vec<(f64, f64)>, CalcError>,
 ) -> Result<Result<Solution, Failure>, CalcError> {
     let Some(mut sides) = evaluate(eq, x0, None)? else {
-        return Ok(Err(Failure::NoSolution { worst: f64::INFINITY }));
+        return Ok(Err(Failure::NonFinite));
     };
     let unit: Vec<f64> = x0.iter().map(|&v| if v == 0.0 { 1.0 } else { v.abs() }).collect();
     let mut scales = Scales::new(mode, &sides);
@@ -109,13 +117,15 @@ pub(crate) fn solve(
         let r = scales.residuals(&sides);
         let cost = half_square_sum(&r);
         let Some(jac) = jacobian(eq, &x, &unit, &sides, &scales)? else {
-            return Ok(Err(Failure::NotConverged { steps }));
+            return Ok(Err(Failure::NonFinite));
         };
         let grad = jt_times(&jac, &r, x.len());
-        if cost == 0.0 || grad.iter().all(|g| g.abs() <= GRADIENT_FLAT) {
+        let flat = GRADIENT_FLAT * norm(&jac) * norm(&r);
+        if cost == 0.0 || grad.iter().all(|g| g.abs() <= flat) {
             break;
         }
         let jtj = normal_matrix(&jac, x.len());
+        let diag = (0..x.len()).map(|k| jtj[k * x.len() + k]).fold(0.0, f64::max);
         loop {
             if steps >= MAX_SOLVE_STEPS {
                 return Ok(Err(Failure::NotConverged { steps }));
@@ -124,7 +134,7 @@ pub(crate) fn solve(
                 break 'outer;
             }
             steps += 1;
-            let trial = damped_step(&jtj, &grad, lambda).and_then(|d| {
+            let trial = damped_step(&jtj, &grad, lambda * diag).and_then(|d| {
                 let moved: Vec<f64> = x.iter().zip(&d).zip(&unit).map(|((&xj, &dj), &uj)| xj + uj * dj).collect();
                 moved.iter().all(|v| v.is_finite()).then_some((d, moved))
             });
@@ -136,7 +146,7 @@ pub(crate) fn solve(
                 (lambda, nu) = (lambda * nu, nu * 2.0);
                 continue;
             };
-            let predicted = 0.5 * d.iter().zip(&grad).map(|(&dj, &gj)| dj * (lambda * dj - gj)).sum::<f64>();
+            let predicted = 0.5 * d.iter().zip(&grad).map(|(&dj, &gj)| dj * (lambda * diag * dj - gj)).sum::<f64>();
             let rho = cost_drop(&r, &scales.residuals(&new_sides)) / predicted;
             if rho.is_nan() || rho <= 0.0 {
                 (lambda, nu) = (lambda * nu, nu * 2.0);
@@ -226,12 +236,12 @@ fn normal_matrix(jac: &[f64], n: usize) -> Vec<f64> {
     out
 }
 
-/// Solves `(JᵀJ + λI)·d = −g`. `None` when the system is singular or the answer isn't finite.
-fn damped_step(jtj: &[f64], grad: &[f64], lambda: f64) -> Option<Vec<f64>> {
+/// Solves `(JᵀJ + damping·I)·d = −g`. `None` when the system is singular or the answer isn't finite.
+fn damped_step(jtj: &[f64], grad: &[f64], damping: f64) -> Option<Vec<f64>> {
     let n = grad.len();
     let mut a = jtj.to_vec();
     for k in 0..n {
-        a[k * n + k] += lambda;
+        a[k * n + k] += damping;
     }
     let mut b: Vec<f64> = grad.iter().map(|g| -g).collect();
     for col in 0..n {
