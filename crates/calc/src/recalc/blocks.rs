@@ -14,6 +14,8 @@ const UNCLOSED: &str = "this Given has no Find or Minerr below it to end its blo
 const NEEDS_GIVEN: &str = "an equation needs a Given above it";
 /// Anything but an equation inside a block.
 const ONLY_EQUATIONS: &str = "only equations (a == b) can go between Given and Find";
+/// A block that ends with no equation in it.
+const NO_EQUATIONS: &str = "a Given block needs at least one equation";
 /// A `Given` inside a block that is already open.
 const NESTED_GIVEN: &str = "a Given can't go inside another block — end the first one with Find or Minerr";
 
@@ -42,10 +44,14 @@ pub(super) struct Resolved {
     pub(super) strays: Vec<(usize, SolveKind)>,
 }
 
-/// The block being read: its members so far and its equations.
+/// The block being read: its members so far, its equations, and the errors of the members that
+/// aren't equations. Those are only errors once a `Find` or `Minerr` ends the block: until then a
+/// lone `Given` (just typed, or left behind) breaks nothing below it.
+#[derive(Default)]
 struct Open {
     members: Vec<usize>,
     equations: Vec<(Expr, Expr)>,
+    errors: Vec<(usize, CalcError)>,
 }
 
 /// Find the blocks among `regions` (each region's parsed statement, in document order), rewriting
@@ -54,9 +60,12 @@ struct Open {
 /// - A `Given` opens a block; one inside an open block is an error.
 /// - Inside a block, each equation (`a == b`) joins it and anything else is an error.
 /// - The first statement whose whole right side, or whole expression, is a `Find`/`Minerr` call
-///   ends it. The call's arguments must be names, at least one. Outside a block such a call is a
-///   stray: see [`Resolved::strays`].
-/// - An equation outside a block is an error, and so is a `Given` that nothing ends.
+///   ends it. The call's arguments must be names, at least one, and the block must hold at least
+///   one equation. Outside a block such a call is a stray: see [`Resolved::strays`].
+/// - An equation outside a block is an error.
+/// - A `Given` that nothing ends is an error on that `Given` alone: nothing below it is an error
+///   for being in its block, so the rest of the document keeps working, and its equations show
+///   nothing, as a block's do.
 pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
     let mut out = Resolved::default();
     let syntax = |message: &str| CalcError::Syntax(message.to_string());
@@ -76,6 +85,8 @@ pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
                 out.strays.push((i, kind));
                 continue;
             };
+            // The block has ended: what is wrong inside it counts now.
+            out.errors.extend(block.errors);
             let unknowns: Option<Vec<String>> = args
                 .iter()
                 .map(|a| match a {
@@ -84,6 +95,7 @@ pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
                 })
                 .collect();
             match unknowns.filter(|u| !u.is_empty()) {
+                Some(_) if block.equations.is_empty() => out.errors.push((i, syntax(NO_EQUATIONS))),
                 Some(unknowns) => {
                     *call = Expr::Solve { kind, unknowns, equations: block.equations };
                     out.blocks.push(Block { closing: i, kind, members: block.members });
@@ -96,7 +108,7 @@ pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
             continue;
         }
         match (stmt, &mut open) {
-            (Stmt::Given, None) => open = Some(Open { members: vec![i], equations: Vec::new() }),
+            (Stmt::Given, None) => open = Some(Open { members: vec![i], ..Open::default() }),
             (Stmt::Constraint { lhs, rhs }, Some(block)) => {
                 block.members.push(i);
                 block.equations.push((lhs.clone(), rhs.clone()));
@@ -105,7 +117,7 @@ pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
             (other, Some(block)) => {
                 block.members.push(i);
                 let message = if matches!(other, Stmt::Given) { NESTED_GIVEN } else { ONLY_EQUATIONS };
-                out.errors.push((i, syntax(message)));
+                block.errors.push((i, syntax(message)));
             }
             (_, None) => {}
         }

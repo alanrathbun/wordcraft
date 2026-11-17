@@ -2376,9 +2376,25 @@ const NESTED_GIVEN: &str = "a Given can't go inside another block — end the fi
 
 #[test]
 fn block_errors() {
-    // An unclosed Given.
+    // An unclosed Given: an error on it alone. What follows works as if it weren't there, and its
+    // equation shows nothing, as a block's does.
     let d = solved_doc(&["x := 1", "Given", "x^2 == 2"]);
     assert_eq!(region(&d, 2).0.state, syntax(UNCLOSED));
+    shows_nothing(&d, 3);
+    let d = solved_doc(&["x := 1", "Given", "x^2 == 2", "y := 3", "Given", "z := y + 1 ="]);
+    assert_eq!(region(&d, 2).0.state, syntax(UNCLOSED));
+    shows_nothing(&d, 3);
+    assert_eq!(region(&d, 4).0.state, CalcState::Fresh);
+    assert_eq!(region(&d, 5).0.state, CalcState::Fresh);
+    assert_eq!(shown_number(&d, 6), 4.0);
+    let d = solved_doc(&["x := 1", "Given", "x^2 == 2", "y := 3", "z := y + 1 ="]);
+    assert_eq!(region(&d, 4).0.state, CalcState::Fresh);
+    assert_eq!(shown_number(&d, 5), 4.0);
+    // A block with no equation.
+    let d = solved_doc(&["x := 1", "Given", "x_s := Find(x)", "y := x_s + 1 ="]);
+    assert_eq!(region(&d, 3).0.state, syntax("a Given block needs at least one equation"));
+    assert_eq!(region(&d, 4).0.state, err(CalcError::Upstream));
+    shows_nothing(&d, 2);
     // A stray Find, in each form that would end a block.
     for (stray, using) in [
         ("x_s := Find(x)", "y := x_s + 1 ="),
@@ -2464,6 +2480,21 @@ fn deleted_given() {
     recalc(&mut d, &no_page);
     let x = shown_number(&d, 7);
     assert!(sig3(x, 2f64.sqrt()) && (x * x - 2.0).abs() <= 1e-9, "{x}");
+    // A block whose every equation is deleted has none.
+    let mut d = Document::new();
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "me", "2026-11-17T00:00:00Z"));
+    d.body = vec![
+        para_block(para(vec![calc_eq(1, "x := 1")])),
+        para_block(para(vec![calc_eq(2, "Given")])),
+        para_block(para_with(vec![calc_eq(3, "x^2 == 2")], &deleted)),
+        para_block(para_with(vec![calc_eq(4, "x^2 == 3")], &deleted)),
+        para_block(para(vec![calc_eq(5, "x_s := Find(x)")])),
+        para_block(para(vec![calc_eq(6, "x_s =")])),
+    ];
+    recalc(&mut d, &no_page);
+    assert_eq!(region(&d, 5).0.state, syntax("a Given block needs at least one equation"));
+    assert_eq!(region(&d, 6).0.state, err(CalcError::Upstream));
+    assert_eq!(region(&d, 2).0.state, CalcState::Fresh);
 }
 
 #[test]
