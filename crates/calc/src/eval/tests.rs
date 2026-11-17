@@ -2758,6 +2758,31 @@ fn no_solution_message() {
     assert!(m.ends_with("; try other guesses"), "{m}");
 }
 
+/// The final review's probes: a difference that is small only next to the sides at the guess, or
+/// next to a huge guess, is no solution. Each is checked at the answer alone.
+#[test]
+fn non_solutions_are_never_shown() {
+    const NONE: &str = "no solution found near the guesses — the equations are still off by ";
+    // From 30, exp(x) + 1 falls to 1 far to the left: 1 against 0.5.
+    let env = env_with(&["x := 30"]);
+    let m = find(&env, &["x"], &["exp(x) + 1 == 0.5"]).expect_err("exp(x) + 1 is never 0.5").to_string();
+    assert!(m.starts_with(NONE), "{m}");
+    for guess in ["x := 1e6", "x := 1e3"] {
+        let env = env_with(&[guess]);
+        let m = find(&env, &["x"], &["x^2 == −1"]).expect_err(guess).to_string();
+        assert!(m.starts_with(NONE), "{guess}: {m}");
+    }
+    for guess in ["x := 1e6", "x := 1e8", "x := 1e3"] {
+        let mut env = env_with(&[guess]);
+        let m = err_in(&mut env, "root(x^2 + 1, x) =");
+        assert!(m.starts_with(NONE), "{guess}: {m}");
+    }
+    // From 1e3 the solve ends near 0, where the equation misses by all of its size.
+    let env = env_with(&["x := 1e3"]);
+    let m = find(&env, &["x"], &["x^2 == −1"]).expect_err("no real root").to_string();
+    assert!(m.contains("off by 100%"), "{m}");
+}
+
 #[test]
 fn failures_have_their_messages() {
     use crate::solve::Failure;
@@ -2768,6 +2793,10 @@ fn failures_have_their_messages() {
     assert_eq!(off(0.0345), "no solution found near the guesses — the equations are still off by 3.5%; try other guesses");
     assert_eq!(off(0.25), "no solution found near the guesses — the equations are still off by 25%; try other guesses");
     assert_eq!(off(3.0e-7), "no solution found near the guesses — the equations are still off by 3.0e-7 of their size; try other guesses");
+    // A percentage from 0.1% up (the most an equation can miss by is 200% of its scale).
+    assert_eq!(off(1e-3), "no solution found near the guesses — the equations are still off by 0.10%; try other guesses");
+    assert_eq!(off(9.9e-4), "no solution found near the guesses — the equations are still off by 9.9e-4 of their size; try other guesses");
+    assert_eq!(off(2.0), "no solution found near the guesses — the equations are still off by 200%; try other guesses");
 }
 
 /// A trial point the equations can't be worked out at (a curve read past its last point) is a

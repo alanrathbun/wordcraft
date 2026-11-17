@@ -25,7 +25,8 @@ pub(crate) struct Solution {
 /// Why no solution came back.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Failure {
-    /// Converged, but some equation still doesn't hold (Find only): the largest |lhs − rhs| / scale.
+    /// Converged, but some equation still doesn't hold (Find only): the largest |lhs − rhs| over
+    /// the equation's scale at the answer ([`HOLDS`]).
     NoSolution { worst: f64 },
     /// Hit MAX_SOLVE_STEPS.
     NotConverged { steps: u32 },
@@ -35,6 +36,16 @@ pub(crate) enum Failure {
 }
 
 /// The step limit and the "holds" tolerance; the guide states both.
+///
+/// An equation holds at the answer when `|lhs − rhs| ≤ HOLDS · scale`, its scale there being
+/// `max(|lhs|, |rhs|, Σⱼ |∂(lhs − rhs)/∂xⱼ| · sizeⱼ)`: the sides' own size, or what a change of
+/// the unknowns by their own size does to the difference, whichever is larger. An unknown's size is
+/// its size at the answer, `|xⱼ|`, but at least `HOLDS · |x0ⱼ|` (`HOLDS` when the guess is 0), so
+/// an unknown that has gone to 0 is measured against its guess. It is judged at the answer only,
+/// never at the guess or a point passed through, so a difference that is small only next to huge
+/// sides (or a huge guess) doesn't hold. A scale of 0 (both sides 0, nothing moves them) holds only
+/// when the sides are equal. And where the solve stopped because no move reduces the differences
+/// at all (a least-squares minimum), only the sides' own size counts: moving can't help there.
 pub(crate) const MAX_SOLVE_STEPS: u32 = 200;
 pub(crate) const HOLDS: f64 = 1e-10;
 
@@ -45,9 +56,9 @@ const LAMBDA_START: f64 = 1e-3;
 const LAMBDA_STUCK: f64 = 1e16;
 /// An unknown's gradient this small relative to its column of `J` times `‖r‖` is stationary.
 const GRADIENT_FLAT: f64 = 1e-15;
-/// A step this small, relative to the unknowns, has reached the limit of double precision.
 /// The smallest damping weight, relative to the largest diagonal entry of `JᵀJ`.
 const DIAG_FLOOR: f64 = 1e-30;
+/// A step this small, relative to the unknowns, has reached the limit of double precision.
 const STEP_TINY: f64 = 1e-15;
 /// The relative size of the forward-difference step: the square root of the machine epsilon.
 const DIFF_STEP: f64 = 1.490_116_119_384_765_6e-8;
@@ -55,9 +66,10 @@ const DIFF_STEP: f64 = 1.490_116_119_384_765_6e-8;
 /// One equation's two sides at some point.
 type Sides = Vec<(f64, f64)>;
 
-/// How the residuals are scaled: by the larger of each equation's sides at the guess and at the
-/// current point (1 if all are 0), so the scale tracks the iterate and the guess, never a point
-/// passed through on the way.
+/// How the iteration scales the residuals: by the larger of each equation's sides at the guess and
+/// at the current point (1 if all are 0), so the scale tracks the iterate and the guess, never a
+/// point passed through on the way. This only steers the iteration; whether an equation holds is
+/// judged at the answer alone ([`HOLDS`]).
 struct Scales {
     mode: Mode,
     /// The largest |side| of each equation at the guess.
@@ -70,6 +82,11 @@ impl Scales {
     fn new(mode: Mode, sides: &Sides) -> Scales {
         let first: Vec<f64> = sides.iter().map(|&(l, r)| l.abs().max(r.abs())).collect();
         Scales { mode, current: first.clone(), first }
+    }
+
+    /// No scaling at all: the raw differences of the sides.
+    fn raw() -> Scales {
+        Scales { mode: Mode::Minerr, first: Vec::new(), current: Vec::new() }
     }
 
     /// Moves the current point to the one where the sides are `sides`.
@@ -98,7 +115,8 @@ impl Scales {
 ///
 /// Unknown `j` is scaled by `|x0[j]|` (by 1 when that is 0) so a guess of zero works. Every trial
 /// step counts toward [`MAX_SOLVE_STEPS`]; with `n` unknowns `eq` is called at most
-/// `(MAX_SOLVE_STEPS + 1)·(n + 1)` times.
+/// `(MAX_SOLVE_STEPS + 1)·(n + 1) + n` times (the last `n` measure the Jacobian at the answer when
+/// Find's check needs it).
 #[cfg(test)]
 pub(crate) fn solve(
     mode: Mode,
@@ -117,6 +135,18 @@ pub(crate) fn solve_charged(
     eq: &mut dyn FnMut(&[f64]) -> Result<Vec<(f64, f64)>, CalcError>,
     work: &mut dyn FnMut(u64) -> Result<(), CalcError>,
 ) -> Result<Result<Solution, Failure>, CalcError> {
+    solve_capped(mode, x0, eq, work, MAX_SOLVE_STEPS)
+}
+
+/// [`solve_charged`] with at most `cap` steps. At the cap, Find returns the point reached if every
+/// equation holds there; otherwise, and always for Minerr, the solve hasn't converged.
+pub(super) fn solve_capped(
+    mode: Mode,
+    x0: &[f64],
+    eq: &mut dyn FnMut(&[f64]) -> Result<Vec<(f64, f64)>, CalcError>,
+    work: &mut dyn FnMut(u64) -> Result<(), CalcError>,
+    cap: u32,
+) -> Result<Result<Solution, Failure>, CalcError> {
     let Some(mut sides) = evaluate(eq, x0, None)? else {
         return Ok(Err(Failure::NonFinite));
     };
@@ -125,7 +155,15 @@ pub(crate) fn solve_charged(
     let mut x = x0.to_vec();
     let (mut lambda, mut nu) = (LAMBDA_START, 2.0);
     let mut steps = 0u32;
+    // Stopped because no move of the unknowns reduces the differences at all: a least-squares
+    // minimum, which is a solution only if the sides agree by themselves.
+    let mut stationary = false;
     'outer: loop {
+        // Every equation holds exactly: done, with no Jacobian to measure (an exact guess next to
+        // a domain edge, as `√(−x) == 0` from 0, has none).
+        if sides.iter().all(|&(l, r)| l == r) {
+            break;
+        }
         let r = scales.residuals(&sides);
         let cost = half_square_sum(&r);
         let count = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
@@ -141,7 +179,11 @@ pub(crate) fn solve_charged(
         // unknown of a tiny magnitude isn't judged by the size of the others.
         let r_norm = norm(&r);
         let flat = |j: usize, g: f64| g.abs() <= GRADIENT_FLAT * diag[j].sqrt() * r_norm;
-        if cost == 0.0 || grad.iter().enumerate().all(|(j, &g)| flat(j, g)) {
+        if cost == 0.0 {
+            break;
+        }
+        if grad.iter().enumerate().all(|(j, &g)| flat(j, g)) {
+            stationary = true;
             break;
         }
         // Marquardt damping: each unknown's own diagonal entry (floored), so unknowns of very
@@ -149,8 +191,9 @@ pub(crate) fn solve_charged(
         let floor = DIAG_FLOOR * diag.iter().copied().fold(0.0, f64::max);
         let diag: Vec<f64> = diag.into_iter().map(|d| d.max(floor)).collect();
         loop {
-            if steps >= MAX_SOLVE_STEPS {
-                return Ok(Err(Failure::NotConverged { steps }));
+            if steps >= cap {
+                let held = mode == Mode::Find && finish(mode, &x, &sides, &unit, false, eq)?.is_ok();
+                return Ok(if held { Ok(Solution { x }) } else { Err(Failure::NotConverged { steps }) });
             }
             if lambda > LAMBDA_STUCK {
                 break 'outer;
@@ -186,18 +229,60 @@ pub(crate) fn solve_charged(
             continue 'outer;
         }
     }
-    Ok(finish(mode, &x, &sides, &scales))
+    finish(mode, &x, &sides, &unit, stationary, eq)
 }
 
-/// The outcome once the iteration has stopped at `x`, where the equations' sides are `sides`.
-fn finish(mode: Mode, x: &[f64], sides: &Sides, scales: &Scales) -> Result<Solution, Failure> {
-    if mode == Mode::Find {
-        let worst = sides.iter().enumerate().map(|(i, &(l, r))| (l - r).abs() / scales.of(i)).fold(0.0, f64::max);
-        if worst > HOLDS {
-            return Err(Failure::NoSolution { worst });
-        }
+/// The outcome once the iteration has stopped at `x`, where the equations' sides are `sides`: for
+/// Find, a solution only if every equation holds there ([`HOLDS`]).
+///
+/// The sides' own size is tried as the scale first: the full scale is never smaller, so an equation
+/// that holds against it holds. Only when that fails, and the solve didn't stop at a `stationary`
+/// point, is the Jacobian measured at `x` (`n` more calls of `eq`, each unknown moved by a step
+/// relative to its size there) for the full scale; if it can't be measured there, the answer
+/// doesn't hold.
+fn finish(
+    mode: Mode,
+    x: &[f64],
+    sides: &Sides,
+    unit: &[f64],
+    stationary: bool,
+    eq: &mut dyn FnMut(&[f64]) -> Result<Sides, CalcError>,
+) -> Result<Result<Solution, Failure>, CalcError> {
+    let solution = Ok(Solution { x: x.to_vec() });
+    if mode == Mode::Minerr {
+        return Ok(solution);
     }
-    Ok(Solution { x: x.to_vec() })
+    let sizes = worst_miss(sides, None);
+    if sizes <= HOLDS {
+        return Ok(solution);
+    }
+    if stationary {
+        return Ok(Err(Failure::NoSolution { worst: sizes }));
+    }
+    // Each unknown's size at the answer, at least HOLDS of its guess's (`unit`).
+    let size: Vec<f64> = x.iter().zip(unit).map(|(&v, &u)| v.abs().max(HOLDS * u)).collect();
+    let Some(slopes) = jacobian(eq, x, &size, sides, &Scales::raw())? else {
+        return Ok(Err(Failure::NoSolution { worst: sizes }));
+    };
+    let worst = worst_miss(sides, Some(&slopes));
+    Ok(if worst <= HOLDS { solution } else { Err(Failure::NoSolution { worst }) })
+}
+
+/// The largest `|lhs − rhs| / scale` over the equations. The scale is the larger side, or with
+/// `slopes` (the Jacobian of `lhs − rhs` with respect to the scaled unknowns, row-major, one row per
+/// equation) also the row's sum of absolute slopes ([`HOLDS`]). Sides that are equal miss by 0,
+/// whatever their scale.
+fn worst_miss(sides: &Sides, slopes: Option<&[f64]>) -> f64 {
+    let n = slopes.map_or(0, |s| s.len() / sides.len().max(1));
+    let worst = |(i, &(l, r)): (usize, &(f64, f64))| {
+        let miss = (l - r).abs();
+        if miss == 0.0 {
+            return 0.0;
+        }
+        let moved = slopes.and_then(|s| s.get(i * n..(i + 1) * n)).map_or(0.0, |row| row.iter().map(|v| v.abs()).sum::<f64>());
+        miss / l.abs().max(r.abs()).max(moved)
+    };
+    sides.iter().enumerate().map(worst).fold(0.0, f64::max)
 }
 
 /// Calls `eq` at `x`. `None` when a side isn't finite, or (given `len`) there aren't `len` equations.

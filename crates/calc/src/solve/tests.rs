@@ -1,7 +1,7 @@
 // Mathcad's saved results are transcribed with all their digits.
 #![allow(clippy::excessive_precision)]
 
-use super::{Failure, HOLDS, MAX_SOLVE_STEPS, Mode, Solution, solve};
+use super::{Failure, HOLDS, MAX_SOLVE_STEPS, Mode, Solution, solve, solve_capped};
 use crate::CalcError;
 use std::f64::consts::PI;
 
@@ -149,7 +149,8 @@ fn step_cap() {
     };
     let out = solve(Mode::Find, &[0.01], &mut eq);
     assert!(matches!(out, Ok(Err(Failure::NoSolution { .. } | Failure::NotConverged { .. }))), "{out:?}");
-    assert!(calls <= (u64::from(MAX_SOLVE_STEPS) + 1) * 2, "{calls} calls");
+    // At most (MAX_SOLVE_STEPS + 1)·(n + 1) + n calls, n = 1.
+    assert!(calls <= (u64::from(MAX_SOLVE_STEPS) + 1) * 2 + 1, "{calls} calls");
 }
 
 #[test]
@@ -242,4 +243,86 @@ fn minerr_mixed_magnitudes() {
 
     let s = solved(Mode::Minerr, &[1e-12, 1e3], |x: &[f64]| Ok(vec![(x[0], 2e-12), (x[0], 4e-12), (x[1], 5e3), (x[1], 7e3)]));
     close(&s.x, &[3e-12, 6e3]);
+}
+
+#[test]
+fn holds_is_judged_at_the_stopping_point() {
+    // From 30 the left side starts near 1e13 and falls to 1 far to the left: 0.5 against 1 is no
+    // solution, however small it is next to the sides at the guess.
+    let out = solve(Mode::Find, &[30.0], &mut one(|x| (x.exp() + 1.0, 0.5)));
+    assert!(matches!(out, Ok(Err(Failure::NoSolution { worst })) if worst > 0.1), "{out:?}");
+    // x² = −1 has no real root, from any guess: a huge one mustn't make the miss look small.
+    for x0 in [1e3, 1e6, 1e8, 1e9, 1e12, 1e15, -1e10, 1e22] {
+        let out = solve(Mode::Find, &[x0], &mut one(|x| (x * x, -1.0)));
+        assert!(matches!(out, Ok(Err(Failure::NoSolution { worst })) if worst > 0.1), "from {x0}: {out:?}");
+    }
+    // Equations that contradict each other, from guesses far larger than any answer.
+    for x0 in [1e9, 1e12, 1e15, 1e22, 1e30] {
+        for other in [3.0, 3.1] {
+            let out = solve(Mode::Find, &[x0], &mut |x: &[f64]| Ok(vec![(x[0], 1.0), (x[0], other)]));
+            assert!(matches!(out, Ok(Err(Failure::NoSolution { .. }))), "x == 1, x == {other} from {x0}: {out:?}");
+        }
+    }
+    for x0 in [1e9, 1e12, 1e15] {
+        let out = solve(Mode::Find, &[x0, x0], &mut |x: &[f64]| Ok(vec![(x[0] + x[1], 1.0), (x[0] + x[1], 3.0)]));
+        assert!(matches!(out, Ok(Err(Failure::NoSolution { .. }))), "x + y == 1, x + y == 3 from {x0}: {out:?}");
+    }
+}
+
+#[test]
+fn a_root_at_zero_holds() {
+    // The solve ends a hair from 0, where both sides are tiny: that is still the root.
+    let cases: [(f64, fn(f64) -> (f64, f64)); 7] = [
+        (5.0, |x| (x, 0.0)),
+        (0.1, |x| (x.sin(), 0.0)),
+        (3.0, |x| (x.sin(), 0.0)),
+        (1.0, |x| (x * x.exp(), 0.0)),
+        (0.5, |x| (2.0 * x + x * x, 0.0)),
+        (0.5, |x| (x.tan(), 0.0)),
+        (1.0, |x| (x.exp() - 1.0, 0.0)),
+    ];
+    for (x0, f) in cases {
+        let mut eq = one(f);
+        let s = solved(Mode::Find, &[x0], &mut eq);
+        assert_holds(&mut eq, &s.x);
+        let root = if x0 == 3.0 { PI } else { 0.0 };
+        assert!((s.x[0] - root).abs() <= 1e-12, "from {x0}: {}", s.x[0]);
+    }
+}
+
+#[test]
+fn an_exact_guess_next_to_a_domain_edge() {
+    // √(−x) = 0 holds at the guess 0; just above it √(−x) isn't a number, so no Jacobian can be
+    // measured there, and none is needed.
+    let mut eq = one(|x| ((-x).sqrt(), 0.0));
+    let s = solved(Mode::Find, &[0.0], &mut eq);
+    assert_eq!(s.x, [0.0]);
+    assert_holds(&mut eq, &s.x);
+}
+
+#[test]
+fn at_the_step_cap_an_answer_that_holds_is_returned() {
+    let mut eq = one(|x| (x * x, 2.0));
+    // Newton from 1 has √2 to double precision after five steps; the sixth, too small to matter,
+    // is what ends the solve. Capped at five, the answer holds, so it is returned.
+    let s = match solve_capped(Mode::Find, &[1.0], &mut eq, &mut |_| Ok(()), 5) {
+        Ok(Ok(s)) => s,
+        other => panic!("{other:?}"),
+    };
+    assert!((s.x[0] - 2f64.sqrt()).abs() <= 1e-12, "{}", s.x[0]);
+    assert_holds(&mut eq, &s.x);
+    // Capped at one step (at 1.5), it doesn't hold: no convergence, as before.
+    assert_eq!(solve_capped(Mode::Find, &[1.0], &mut eq, &mut |_| Ok(()), 1), Ok(Err(Failure::NotConverged { steps: 1 })));
+    // Minerr has no "holds" to check: at the cap it hasn't converged.
+    assert_eq!(solve_capped(Mode::Minerr, &[1.0], &mut eq, &mut |_| Ok(()), 5), Ok(Err(Failure::NotConverged { steps: 5 })));
+}
+
+#[test]
+fn three_reservoirs_from_a_zero_guess() {
+    let s = solved(Mode::Find, &[0.0, 5.0, 5.0], reservoirs);
+    assert_holds(&mut reservoirs, &s.x);
+    let gpm = 448.83116883;
+    assert!(sig3(area(0) * s.x[0] * gpm, -1589.5412631603367), "{:?}", s.x);
+    assert!(sig3(area(1) * s.x[2] * gpm, 6697.8072260949511), "{:?}", s.x);
+    assert!(sig3(area(2) * s.x[1] * gpm, 8287.3484892554116), "{:?}", s.x);
 }

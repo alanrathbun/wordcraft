@@ -2665,3 +2665,24 @@ fn pump_operating_point() {
     let off = shown_number(&d, 37);
     assert!(off.abs() <= 1e-9 * head, "{off}");
 }
+
+/// The final review's probes: each is no solution, and shows the no-solution error rather than a
+/// number.
+#[test]
+fn a_non_solution_is_never_shown() {
+    let no_solution = |d: &Document, id: u64| match &region(d, id).0.state {
+        CalcState::Error(m) => assert!(m.starts_with("no solution found near the guesses — the equations are still off by "), "region {id}: {m}"),
+        other => panic!("region {id}: {other:?} ({})", region(d, id).1),
+    };
+    let d = solved_doc(&["x := 30", "Given", "exp(x) + 1 == 0.5", "x_s := Find(x) ="]);
+    no_solution(&d, 4);
+    let d = solved_doc(&["x := 1e6", "Given", "x^2 == −1", "x_s := Find(x) ="]);
+    no_solution(&d, 4);
+    for guess in ["x := 1e6", "x := 1e8"] {
+        let d = solved_doc(&[guess, "root(x^2 + 1, x) ="]);
+        no_solution(&d, 2);
+    }
+    // From 1e3 the miss is all of the equation's size, and the message says so.
+    let d = solved_doc(&["x := 1e3", "root(x^2 + 1, x) ="]);
+    assert_eq!(region(&d, 2).0.state, syntax("no solution found near the guesses — the equations are still off by 100%; try other guesses"));
+}

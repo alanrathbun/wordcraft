@@ -408,10 +408,11 @@ fn solve_failure(failure: Failure) -> CalcError {
     }
 }
 
-/// How far off the equations still are, from the largest relative residual `worst`: as a percentage
-/// with two significant figures when that reads naturally, else as the plain relative amount.
+/// How far off the equations still are, from the largest miss relative to its equation's scale at
+/// the answer, `worst` (at most 2: no miss exceeds both sides): as a percentage with two
+/// significant figures from 0.1% up, else as the plain relative amount.
 fn off_by(worst: f64) -> String {
-    if (0.001..1e6).contains(&worst) {
+    if worst >= 0.001 {
         let percent = worst * 100.0;
         // Two significant figures: one decimal place less than the digits before the point leave.
         let places = (1.0 - percent.log10().floor()).clamp(0.0, 3.0) as usize;
