@@ -184,7 +184,8 @@ one unit in that graph. Its closing region depends on:
   - Where the solve stopped because no move of the unknowns reduces the differences (a
     least-squares minimum, as with equations that contradict each other), only the sides' sizes
     count.
-  - A scale of 0 (both sides 0 and nothing moves them) holds only when the sides are equal.
+  - Sides that are exactly equal always hold, whatever the scale (so a scale of 0 never divides
+    0 by 0).
   - The iteration may scale however converges best; only this check decides.
   - The no-solution message reports the worst miss against this scale: as a percentage from 0.1%
     up, else as "x.xe-n of their size".

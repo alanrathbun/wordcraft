@@ -43,8 +43,8 @@ pub(crate) enum Failure {
 /// its size at the answer, `|xⱼ|`, but at least `HOLDS · |x0ⱼ|` (`HOLDS` when the guess is 0), so
 /// an unknown that has gone to 0 is measured against its guess. It is judged at the answer only,
 /// never at the guess or a point passed through, so a difference that is small only next to huge
-/// sides (or a huge guess) doesn't hold. A scale of 0 (both sides 0, nothing moves them) holds only
-/// when the sides are equal. And where the solve stopped because no move reduces the differences
+/// sides (or a huge guess) doesn't hold. Sides that are exactly equal hold whatever the scale (so a
+/// scale of 0 never divides 0 by 0). And where the solve stopped because no move reduces the differences
 /// at all (a least-squares minimum), only the sides' own size counts: moving can't help there.
 pub(crate) const MAX_SOLVE_STEPS: u32 = 200;
 pub(crate) const HOLDS: f64 = 1e-10;

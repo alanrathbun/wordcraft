@@ -2647,9 +2647,10 @@ fn find_two_unknowns_is_a_column_in_order() {
 #[test]
 fn a_function_in_an_equation_sees_the_guess() {
     let mut env = env_with(&["x := 1"]);
-    run(&mut env, "h(a) := a + x").expect("defines");
-    // h(0) is the guess, 1, so x == h(0) + 3 is x == 4 (were it the unknown, x == x + 3 has none).
-    let x = values_of(find(&env, &["x"], &["x == h(0) + 3"]).expect("solves"))[0];
+    run(&mut env, "shift(a) := a + x").expect("defines");
+    // shift(0) is the guess, 1, so x == shift(0) + 3 is x == 4 (were it the unknown, x == x + 3
+    // has none).
+    let x = values_of(find(&env, &["x"], &["x == shift(0) + 3"]).expect("solves"))[0];
     assert!(sig3(x, 4.0) && (x - 4.0).abs() <= 1e-9, "{x}");
 }
 

@@ -756,9 +756,10 @@ unit. It is the value the solve starts from, and it sets the unknown's dimension
 - A guess of zero is fine (`V_1 := 0 ft/sec`).
 - Inside a function, an unknown that is also one of the function's parameters starts from the
   argument it was called with, as in Mathcad: `q(x) := root(x^2 − 2, x)` starts from `x`.
-- A function called from the equations sees the guess, not the unknown: with `h(a) := a + x`,
-  the equation `h(1) == 5` reads the document's `x`, whatever value the solve is trying. Write
-  the unknown into the equation itself, or pass it in (`h(1, x)` with `h(a, x) := a + x`).
+- A function called from the equations sees the guess, not the unknown: with
+  `shift(a) := a + x`, the equation `shift(1) == 5` reads the document's `x`, whatever value the
+  solve is trying. Write the unknown into the equation itself, or pass it in (`shift(1, x)` with
+  `shift(a, x) := a + x`).
 
 ### Several unknowns
 
@@ -864,10 +865,9 @@ looks small next to huge sides at the guess (or next to a huge guess) doesn't pa
 makes the test work the same in psi or in Pa, and keeps `… == 0` and `root` meaningful, where
 one side is exactly 0: there the sides are judged against how much the unknowns move them. An
 unknown that has gone to 0 is measured against its starting value, so a root at 0 still holds.
-Two more rules keep a near miss from passing: where the solve stopped because no change of the
-unknowns makes the sides any closer (equations that contradict each other), only the sides'
-own sizes count; and if the sides are both 0 and nothing moves them, the equation holds only
-when they are equal.
+Where the solve stopped because no change of the unknowns makes the sides any closer (equations
+that contradict each other), only the sides' own sizes count, so a near miss there doesn't pass.
+Sides that are exactly equal always hold.
 
 If `Find` runs out of steps (200) at a point where every equation already holds, it returns that
 point; otherwise it is the "didn't converge" error.
