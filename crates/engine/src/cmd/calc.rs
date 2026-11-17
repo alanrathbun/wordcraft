@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 use wordcraft_calc::{
     CalcError, RecalcReport, calc_unchanged, check_new_name, check_quote_index, check_quote_unit, data_tables, defined_columns, defined_name,
-    defined_names, freeze_outside_body, is_calc_object, mark_stale, parse, recalc,
+    defined_names, freeze_outside_body, is_calc_object, mark_stale, names_defined_by, parse, recalc,
 };
 use wordcraft_doc::calc::{CalcRegion, CalcState, CalcTable, GMeans, QuoteSpec, UnitSystem, calc_field_instr, parse_calc_field};
 use wordcraft_doc::math::Math;
@@ -282,10 +282,12 @@ pub(crate) struct RegionPages {
     pages: std::sync::Arc<HashMap<u64, u32>>,
 }
 
-/// Whether two (live) body regions define the same name.
+/// Whether two (live) body regions define the same name (each name of `[a; b] := …` counting).
 fn repeats_a_name(doc: &Document) -> bool {
     let mut seen = HashSet::new();
-    body_regions(doc).iter().any(|(_, c)| parse(&c.source).ok().is_some_and(|stmt| defined_name(&stmt).is_some_and(|n| !seen.insert(n.to_string()))))
+    body_regions(doc)
+        .iter()
+        .any(|(_, c)| parse(&c.source).ok().is_some_and(|stmt| names_defined_by(&stmt).iter().any(|n| !seen.insert(n.to_string()))))
 }
 
 /// The page number (as shown) of each body region, by id; the first region with an id wins.
@@ -472,16 +474,13 @@ fn name_param(v: &Value) -> Result<&str, CmdError> {
     Ok(name)
 }
 
-/// The backstop for the CLI, MCP and agents: a source whose name is a unit, function or constant,
-/// or is already defined by another region (`editing` being the region whose source changes), is
-/// refused. A source that doesn't parse defines nothing and passes; it shows its error at the
-/// region.
+/// The backstop for the CLI, MCP and agents: a source with a name (any of `[a; b] := …`'s) that is
+/// a unit, function or constant, or is already defined by another region (`editing` being the
+/// region whose source changes), is refused, with the first such name's error. A source that
+/// doesn't parse defines nothing and passes; it shows its error at the region.
 fn check_source_name(doc: &Document, source: &str, editing: Option<u64>) -> Result<(), CmdError> {
     let Ok(stmt) = parse(source) else { return Ok(()) };
-    match defined_name(&stmt) {
-        Some(name) => check_new_name(doc, name, editing).map_err(|e| CmdError::Failed(e.to_string())),
-        None => Ok(()),
-    }
+    names_defined_by(&stmt).into_iter().try_for_each(|name| check_new_name(doc, name, editing).map_err(|e| CmdError::Failed(e.to_string())))
 }
 
 // ---------------------------------------------------------------------------------------------

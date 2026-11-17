@@ -174,20 +174,23 @@ pub fn spell_logic(text: &str, cursor: usize) -> (String, usize) {
     (out, at.unwrap_or(out_len))
 }
 
-/// The name a source defines (`σ` for `σ := P/A_b =`); `None` when it defines nothing or doesn't
-/// parse (its error then shows at the region).
-pub fn defined_name_of(source: &str) -> Option<String> {
-    let stmt = wordcraft_calc::parse(source).ok()?;
-    wordcraft_calc::defined_name(&stmt).map(str::to_string)
+/// The names a source defines (`σ` for `σ := P/A_b =`, `a` and `b` for `[a; b] := …`), in
+/// order; none when it defines nothing or doesn't parse (its error then shows at the region).
+pub fn defined_names_of(source: &str) -> Vec<String> {
+    let Ok(stmt) = wordcraft_calc::parse(source) else { return Vec::new() };
+    wordcraft_calc::names_defined_by(&stmt).into_iter().map(str::to_string).collect()
 }
 
-/// The source with its defined name `old` (the head before `:=` or `≔`) renamed `new`; a
-/// function's parameters stay (`f(x) := …` → `g(x) := …`). `None` when the head doesn't start
-/// with the whole name.
+/// The source with its defined name `old` (in the head before `:=` or `≔`) renamed `new`; a
+/// function's parameters stay (`f(x) := …` → `g(x) := …`), and in `[a; b] := …` the other names
+/// do. `None` when the head doesn't start with the whole name (or, for `[a; b]`, hold it).
 pub fn rename_source(source: &str, old: &str, new: &str) -> Option<String> {
     let head_end = [source.find(":="), source.find(DEFINE_MARK)].into_iter().flatten().min()?;
     let head = source.get(..head_end)?;
     let lead = head.len() - head.trim_start().len();
+    if head.get(lead..)?.starts_with('[') {
+        return rename_in_list(source, head_end, old, new);
+    }
     let rest = head.get(lead..)?.strip_prefix(old)?;
     // The whole name: `Px` doesn't start with the name `P`.
     if rest.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
@@ -195,6 +198,21 @@ pub fn rename_source(source: &str, old: &str, new: &str) -> Option<String> {
     }
     let after = source.get(lead + old.len()..)?;
     Some(format!("{}{new}{after}", source.get(..lead)?))
+}
+
+/// [`rename_source`] for the head `[a; b; …]` (`source` up to `head_end`): the one name between
+/// `[`, `;` and `]` that is all of `old`.
+fn rename_in_list(source: &str, head_end: usize, old: &str, new: &str) -> Option<String> {
+    let head = source.get(..head_end)?;
+    let mut start = head.find('[')? + 1;
+    for piece in head.get(start..)?.split([';', ']']) {
+        let name_at = start + (piece.len() - piece.trim_start().len());
+        if piece.trim() == old {
+            return Some(format!("{}{new}{}", source.get(..name_at)?, source.get(name_at + old.len()..)?));
+        }
+        start += piece.len() + 1;
+    }
+    None
 }
 
 /// The first of `<name>_1`, `<name>_2`, … up to `<name>_99` that `calc.checkName` accepts (for the
@@ -510,7 +528,8 @@ impl CalcBox {
         if source.trim().is_empty() {
             return Commit::Stay;
         }
-        if let Some(name) = defined_name_of(&source) {
+        // Each name of `[a; b] := …` in turn: the first that clashes gets the prompt.
+        for name in defined_names_of(&source) {
             match check_name(&mut app.session, &name, self.editing) {
                 Ok(v) if !is_ok(&v) => {
                     self.prompt = Some(NamePrompt::new(app, &name, &v, self.editing));

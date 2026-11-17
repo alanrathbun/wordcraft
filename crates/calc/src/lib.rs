@@ -24,7 +24,7 @@ pub mod render;
 mod solve;
 mod tables;
 
-pub use ast::{Cmp, Expr, Logic, Op, Show, SolveKind, Stmt, defined_name, free_names};
+pub use ast::{Cmp, Expr, Logic, Op, Show, SolveKind, Stmt, defined_name, defined_names as names_defined_by, free_names};
 pub use eval::{Env, check_name, eval_expr, run_stmt};
 pub use parse::parse;
 pub use recalc::{

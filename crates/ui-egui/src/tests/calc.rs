@@ -195,6 +195,29 @@ fn duplicate_name_prompts_for_rename() {
     assert_eq!(sources(h.state()), ["P := 1500 lbf", "P_1 := 2 lbf"]);
 }
 
+/// Each name of `[a; b] := …` gets the same prompt as a single definition: here the second one,
+/// renamed in place.
+#[test]
+fn a_name_of_several_prompts_for_rename() {
+    let mut a = app();
+    a.run("insert.calculation", json!({"source": "P := 1500 lbf"})).unwrap();
+    a.run("text.newParagraph", json!({})).unwrap();
+    let mut h = ready(a);
+    open_box(&mut h);
+    type_text(&mut h, "[q; P] := [1; 2]");
+    enter(&mut h);
+    let b = calc_box(h.state()).expect("the box stays open");
+    let prompt = b.prompt.expect("the unique-name prompt shows");
+    assert_eq!(prompt.name, "P");
+    assert_eq!(prompt.new_name, "P_1");
+    assert!(prompt.message.starts_with("P is already defined on page 1"), "{}", prompt.message);
+    assert_eq!(sources(h.state()), ["P := 1500 lbf"], "nothing inserted under the clashing name");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Rename").click();
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none(), "Rename commits");
+    assert_eq!(sources(h.state()), ["P := 1500 lbf", "[q; P_1] := [1; 2]"]);
+}
+
 /// A unit's name: the prompt gives the reserved-name message (and no Go to existing).
 #[test]
 fn unit_name_prompts_for_rename() {
@@ -292,8 +315,13 @@ fn calc_rename_suggestion_takes_the_first_free_name() {
     assert_eq!(calc_ui::rename_source("P := 2 lbf", "P", "P_3").as_deref(), Some("P_3 := 2 lbf"));
     assert_eq!(calc_ui::rename_source("  f(x) \u{2254} x^2", "f", "g").as_deref(), Some("  g(x) \u{2254} x^2"));
     assert_eq!(calc_ui::rename_source("Px := 1", "P", "Q"), None, "only the whole name");
-    assert_eq!(calc_ui::defined_name_of("σ := P/A_b =").as_deref(), Some("σ"));
-    assert_eq!(calc_ui::defined_name_of("P/2 ="), None, "a bare evaluation defines nothing");
+    assert_eq!(calc_ui::defined_names_of("σ := P/A_b ="), ["σ"]);
+    assert!(calc_ui::defined_names_of("P/2 =").is_empty(), "a bare evaluation defines nothing");
+    assert_eq!(calc_ui::defined_names_of("[a; b_1] := Find(x, y)"), ["a", "b_1"]);
+    // A name of several, renamed where it stands, whole names only.
+    assert_eq!(calc_ui::rename_source("[a; b] := v", "b", "b_1").as_deref(), Some("[a; b_1] := v"));
+    assert_eq!(calc_ui::rename_source(" [ab; b; c] \u{2254} v", "b", "B").as_deref(), Some(" [ab; B; c] \u{2254} v"));
+    assert_eq!(calc_ui::rename_source("[ab; c] := v", "b", "B"), None, "only a whole name");
 }
 
 /// `:=` shows as `≔` when the font has it, with the cursor kept in place; never without.

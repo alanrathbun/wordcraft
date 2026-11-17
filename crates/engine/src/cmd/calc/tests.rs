@@ -174,6 +174,44 @@ fn duplicate_message_names_page() {
     }
 }
 
+/// Each name of `[a; b] := …` is checked as a single definition's is.
+#[test]
+fn a_definition_of_several_names_is_checked_name_by_name() {
+    let mut s = session();
+    let (p, _, _) = sample(&mut s);
+    let before = s.doc.clone();
+    for source in ["[P; q] := [1; 2]", "[q; P] := [1; 2]", "[q; m] := [1; 2]"] {
+        let e = s.run("insert.calculation", &json!({"source": source})).unwrap_err();
+        let want = if source.contains('m') { "unit, function or constant" } else { "P is already defined" };
+        assert!(e.to_string().contains(want), "{source}: {e}");
+        assert!(s.doc.same_content(&before), "{source}: the document is unchanged");
+    }
+    let many = calc(&mut s, "[q; r] := [1; 2]");
+    // Renaming a region so one of its names is another's is refused; its own names are fine.
+    let e = s.run("calc.setSource", &json!({"id": many, "source": "[q; A_b] := [1; 2]"})).unwrap_err();
+    assert!(e.to_string().contains("A_b is already defined"), "{e}");
+    run(&mut s, "calc.setSource", json!({"id": many, "source": "[r; q] := [3; 4]"}));
+    let e = s.run("calc.setSource", &json!({"id": p, "source": "q := 1"})).unwrap_err();
+    assert!(e.to_string().contains("q is already defined"), "{e}");
+}
+
+/// A pasted copy of `[a; b] := …` names the page of the first, as a single definition's does.
+#[test]
+fn a_copied_definition_of_several_names_names_the_page() {
+    let mut s = session();
+    calc(&mut s, "[q; r] := [1; 2]");
+    sample(&mut s);
+    copy_object(&mut s, 0);
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    let (r, _) = regions(&s).pop().unwrap();
+    assert_eq!(r.source, "[q; r] := [1; 2]");
+    match r.state {
+        CalcState::Error(m) => assert!(m.contains("q is already defined on page 1"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn undo_restores_results() {
     let mut s = session();
