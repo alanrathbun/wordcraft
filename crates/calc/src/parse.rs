@@ -557,13 +557,10 @@ fn lex_number(src: &str, start: usize, chars: &mut Chars<'_>) -> usize {
 // Statement head
 // ---------------------------------------------------------------------------------------------
 
-/// The tokens before `:=` must be `name`, `name(param, ...)` or `name[i]`: the name, the range
-/// variable of an indexed definition, and the parameters. A keyword in any of those places is a
-/// [`CalcError::Keyword`]. `src` is the text the tokens came from.
 /// The names of the head of a multiple definition, `[a; b; …]`: two or more names, each once,
 /// separated by `;` and closed by `]`, with nothing after it.
 fn many_head(src: &str, head: &[Tok]) -> Result<Vec<String>, CalcError> {
-    let bad = || syntax("a definition of several names is written like [a; b] := Find(a, b)");
+    let bad = || syntax("a definition of several names is written like [a; b] := Find(x, y)");
     let mut names: Vec<String> = Vec::new();
     let mut it = head.iter().skip(1);
     loop {
@@ -587,6 +584,9 @@ fn many_head(src: &str, head: &[Tok]) -> Result<Vec<String>, CalcError> {
     }
 }
 
+/// The tokens before `:=` must be `name`, `name(param, ...)` or `name[i]`: the name, the range
+/// variable of an indexed definition, and the parameters. A keyword in any of those places is a
+/// [`CalcError::Keyword`]. `src` is the text the tokens came from.
 fn define_head(src: &str, head: &[Tok]) -> Result<(String, Option<String>, Vec<String>), CalcError> {
     let bad = || syntax("`:=` must follow a name, or a function like f(x, y)");
     // A keyword written as a word (`or`), where a name belongs.

@@ -913,6 +913,8 @@ fn parse_define_many() {
         syntax(src);
     }
     assert_eq!(syntax_msg("[a; a] := v"), "`a` is repeated");
+    // The hint's example isn't circular: the unknowns are other names than the results.
+    assert_eq!(syntax_msg("[a] := v"), "a definition of several names is written like [a; b] := Find(x, y)");
     // A keyword where a name belongs is the keyword error, as in any other head.
     assert_eq!(parse("[a; or] := v"), Err(CalcError::Keyword("or".into())));
 }
