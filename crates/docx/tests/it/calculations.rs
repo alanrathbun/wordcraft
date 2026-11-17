@@ -966,3 +966,61 @@ fn origin_round_trips_through_the_store() {
     assert_eq!(back.calc_settings.as_ref().map(|s| s.origin), Some(1));
     assert_eq!(region(&back, 8).1, region(&doc, 8).1);
 }
+
+/// A document with a solve block: a guess, `Given`, one equation and the region that closes it.
+fn block_doc() -> Document {
+    let mut d = Document::new();
+    d.body = ["x := 1", "Given", "x^2 == 2", "x_s := Find(x) = ?"]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mut p = Paragraph::with_text("", CharProps::default());
+            p.insert_object(0, calc_eq(i as u64 + 1, s, false), &CharProps::default()).unwrap();
+            para_block(p)
+        })
+        .collect();
+    wordcraft_calc::recalc(&mut d, &|_| None);
+    d
+}
+
+#[test]
+fn block_survives_word() {
+    let doc = block_doc();
+    for (r, linear) in regions(&doc) {
+        assert_eq!(r.state, CalcState::Fresh, "{} → {linear}", r.source);
+    }
+    let solved = region(&doc, 4).1;
+    assert!(solved.contains("1.4"), "the block solved before saving: {solved}");
+
+    // Saved and reopened: the same sources, the same results.
+    let bytes = save(&doc);
+    let back = open(&bytes);
+    assert!(!has_markers(&back));
+    for (i, source) in ["x := 1", "Given", "x^2 == 2", "x_s := Find(x) = ?"].iter().enumerate() {
+        let (r, linear) = region(&back, i as u64 + 1);
+        assert_eq!(&r.source, source);
+        assert_eq!(r.state, CalcState::Fresh, "{source} came back as {:?} ({linear})", r.state);
+        assert_eq!(linear, region(&doc, i as u64 + 1).1, "{source}");
+    }
+    assert_eq!(regions(&open(&save(&back))), regions(&back), "a second round trip is just as clean");
+
+    // The equation edited in Word: it is flagged, and the region that closes its block fails.
+    let edited = edit_document(&bytes, |xml| {
+        let sdt = sdt_of(&xml, 3);
+        let changed = sdt.replacen(r#"xml:space="preserve">2</m:t></m:r></m:oMath>"#, r#"xml:space="preserve">3</m:t></m:r></m:oMath>"#, 1);
+        assert_ne!(sdt, changed, "the equation's right side is found: {sdt}");
+        xml.replace(&sdt, &changed)
+    });
+    let back = open(&edited);
+    let (eq, linear) = region(&back, 3);
+    assert_eq!(eq.state, CalcState::EditedOutside);
+    assert_eq!(eq.source, "x^2 == 2", "the source is kept for the author to resolve");
+    assert!(linear.ends_with(" ⚠"), "the edited equation is marked: {linear}");
+    let (closing, linear) = region(&back, 4);
+    assert_eq!(closing.state, CalcState::Error("depends on a calculation edited in Word — resolve it".into()), "{linear}");
+    assert!(!linear.contains("1.4") && linear.contains('⚠'), "{linear}");
+    // The guess and the Given are untouched.
+    for id in [1, 2] {
+        assert_eq!(region(&back, id).0.state, CalcState::Fresh);
+    }
+}

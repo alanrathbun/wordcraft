@@ -32,7 +32,8 @@ A name can't be a unit, a built-in function or a constant. That rules out `m`, `
 `R_u` and the rest (`h`, `lb` and `R` are not units, so they are free). Use a subscript instead:
 `A_b`, `L_1`. A subscript can't be empty (`a__b` and `x_` are refused). The array
 functions (`sum`, `length`, `lookup` and the rest; see
-[Vectors, matrices and data tables](#vectors-matrices-and-data-tables)) are reserved too. A
+[Vectors, matrices and data tables](#vectors-matrices-and-data-tables)) are reserved too, and
+so are `Given`, `Find`, `Minerr` and `root` (see [Solving](#solving)). A
 definition that uses one of these names shows the reserved-name error, and every calculation that
 uses the name shows "depends on a calculation with an error" until the definition is renamed: the
 name never quietly means the unit, function or constant instead.
@@ -695,6 +696,222 @@ Text, comparisons, cases (as a left brace, one line per case) and sums are saved
 math that reads correctly in Word, and reopen live in WordCraft. A text column's cells are an
 ordinary Word table; if one is edited in Word, the new values are used and the status bar says so,
 as for other calculation data.
+
+## Solving
+
+A calculation can solve equations, as Mathcad's solve blocks do: you write the equations, give a
+starting value for each unknown, and `Find` returns the values that make the equations hold. A
+block is written as it is in Mathcad, so a report shows the governing equations and a Mathcad
+solve block maps over line for line.
+
+### Typing a block
+
+A block is three kinds of calculation, one under the other:
+
+1. `Given`, alone in its calculation.
+2. The equations, each written `left == right` (`==` is shown as the bold `=`).
+3. A calculation that ends the block with `Find(…)`.
+
+The Colebrook friction factor in a pipe, solved for `f`:
+
+```
+Re := 200000
+ε_r := 0.0002
+f := 0.02
+Given
+1/√f == −2·log(ε_r/3.7 + 2.51/(Re·√f))
+f_D := Find(f) =                            → 0.017
+```
+
+The results here are shown at the default three decimal places (see
+[How results are shown](#how-results-are-shown)); `f_D` is 0.017098 to six.
+
+- The calculation that ends a block is the first one whose whole right side is `Find(…)` or
+  `Minerr(…)`: `name := Find(…)`, `name(params) := Find(…)`, `[a; b] := Find(…)` or `Find(…) =`.
+  `Find`'s arguments are the unknowns, written as bare names: `Find(f)`, `Find(x, y)`.
+- `Given` and the equations show no result. An error shows on them only when the block is wrong.
+- A block is the one place in a document where order matters. Everywhere else a calculation can
+  still be above or below what it uses. The equations can use any name defined anywhere, and the
+  calculation that ends the block updates when any of them changes.
+- Inside the equations an unknown's name means the unknown being solved for, not its starting
+  value.
+- Only equations go between `Given` and `Find`. Put ordinary definitions and results above
+  `Given` or below the block.
+- A calculation inside a tracked deletion is ignored: it doesn't open, close or join a block.
+- The sides of an equation must be single numbers of the same dimension (`p == z` with psi on one
+  side and ft on the other is the usual unit error, on the calculation that ends the block).
+
+### Starting values
+
+Each unknown needs an ordinary definition somewhere in the document: one number, with or without a
+unit. It is the value the solve starts from, and it sets the unknown's dimension, so a guess in
+`ft` gives an answer in `ft`.
+
+- Guesses are shared across the document. Two blocks that solve for `x` start from the same `x`.
+  To start a second block from another value, give its unknown another name.
+- The guess keeps its own name and value everywhere else. Showing `f =` after the block above
+  shows 0.02, not the answer. So the answer needs a new name: `x := Find(x)` is a duplicate
+  definition, as any name defined twice is. Mathcad worksheets often do this, so rename the result
+  when you bring one over.
+- A guess of zero is fine (`V_1 := 0 ft/sec`).
+- Inside a function, an unknown that is also one of the function's parameters starts from the
+  argument it was called with, as in Mathcad: `q(x) := root(x^2 − 2, x)` starts from `x`.
+
+### Several unknowns
+
+`Find(x, y)` gives a column vector, in the order listed. Its elements can have different units.
+
+```
+x := 1
+y := 1
+Given
+x + y == 5
+x − y == 1
+[x_s; y_s] := Find(x, y) =                  → [3; 2]
+```
+
+`[x_s; y_s] := …` defines each name from the matching element. It isn't limited to `Find`: the
+right side can be any expression that gives a column vector of that length. The names follow the
+usual rules, and one that is already defined is the usual duplicate error. A solve can have up to
+50 unknowns.
+
+There can be more equations than unknowns, as long as they agree. With too few equations to fix
+the answer, `Find` returns the answer nearest the starting values, as Mathcad does.
+
+### `Minerr`
+
+`Minerr(x, y)` is written like `Find`, but it returns the closest fit instead of requiring a
+solution. It minimizes the sum of the squared differences between the two sides of each equation,
+taken in SI base units (which is how Mathcad holds values), so mixed units don't favor one
+equation.
+
+```
+x := 1
+y := 1
+Given
+x + y == 3
+x − y == 1
+x == 2.2
+[x_m; y_m] := Minerr(x, y) =                → [2.067; 1]
+```
+
+`Find` returns only when every equation holds. `Minerr` is an error only when the solve can't
+settle on an answer or the answer isn't a finite number.
+
+### `root`
+
+`root(expression, x)` solves `expression = 0` for `x`, starting from `x`'s guess, and works
+anywhere an expression can, including in a function body:
+
+```
+x := 1
+x_r := root(x^2 − 2, x) =                   → 1.414
+q(a) := root(x^2 − a, x)
+q(9) =                                      → 3
+```
+
+Inside the expression, `x` is the unknown. `root` has the same rules for guesses, dimensions and
+an answer that isn't a root as `Find`. It has no search range (`root(f, x, a, b)`) yet.
+
+### Blocks as functions
+
+A block can be a function of the values it needs, which is how the Colebrook factor is written in a
+pump worksheet:
+
+```
+f := 0.02
+Given
+1/√f == −2·log(ε_r/3.7 + 2.51/(R·√f))
+f_turb(R, ε_r) := Find(f)
+f_turb(200000, 0.0002) =                    → 0.017
+```
+
+Each call solves again with the arguments it is given. The starting value is still the document's
+`f`. `R` and `ε_r` are parameters here, so they need no definitions of their own.
+
+A call with a vector solves the whole vector at once when the equations allow it. When they need
+single numbers, as these do, the function solves once for each element:
+
+```
+f_turb([1e5; 2e5; 1e6], 0.0002) =          → [0.019; 0.017; 0.015]
+```
+
+- An element with no solution is an error that names it ("element 1: …").
+- In a case branch worked out per element (see [Cases](#cases)), only the failing element fails.
+  The other elements keep their results.
+- A function with several unknowns takes single values; it can't be called with a vector.
+- Each element's solve counts against the document's work limit.
+
+### Accuracy
+
+WordCraft solves to nearly full double precision; Mathcad stops at its default tolerance of
+0.001. A WordCraft answer can therefore differ from a Mathcad saved result in the fourth or fifth
+significant figure by being more exact.
+
+| Setting | Value |
+| --- | --- |
+| An equation holds when its two sides differ by no more than | 1e-10 of the equation's scale |
+| The equation's scale | the larger of the two sides' sizes, at the starting values and at the answer |
+| The most steps one solve takes (`MAX_SOLVE_STEPS`) | 200 |
+| The most unknowns in one solve | 50 |
+
+The scale makes the test work the same in psi or in Pa, and keeps `… == 0` meaningful, where one
+side is exactly 0. If both sides are 0 at the starting values and at the answer, the equation
+holds.
+
+`Find` checks every equation at its answer before it returns, so a result is never shown for
+equations that aren't satisfied. Every try of the equations also counts against the limit on a
+document's work, so a solve can't freeze the document.
+
+To check a result by hand, put the answer back into an equation: `lhs − rhs =` after the block,
+using the name you gave the answer. WordCraft's own tests check Mathcad's saved results to three
+significant figures: a result agrees when it is within half a unit of the third significant
+figure of Mathcad's, so 207.6 ft passes against 207.61 ft and 208.2 ft fails.
+
+### Errors
+
+| Message | What it means |
+| --- | --- |
+| only equations (a == b) can go between Given and Find | A calculation in the block that isn't an equation. It shows on that calculation, once the block closes. |
+| an equation needs a Given above it | An `==` calculation with no open block above it. |
+| a Given can't go inside another block — end the first one with Find or Minerr | A second `Given` before the first block has ended. |
+| this Given has no Find or Minerr below it to end its block | A `Given` that nothing ends. It shows on the `Given` alone, and the calculations below it work as usual. |
+| a Given block needs at least one equation | `Given` followed straight by `Find`. |
+| Find must end a Given block | A `Find` or `Minerr` with no `Given` above it. |
+| Find's arguments are the unknowns, like Find(x, y) | `Find` was given something other than names. |
+| give f a starting value | The unknown `f` has no definition to start from. |
+| f's starting value must be one number — define it like f := 1 | The definition is a vector or a function, not one number. |
+| a solve works on single numbers — a vector can't be an unknown or a side of an equation | An unknown or a side of an equation is a vector. |
+| no solution found near the guesses — the equations are still off by …; try other guesses | The solve stopped where an equation still doesn't hold. The message says by how much. Try other starting values. |
+| the solve didn't converge in N steps — try other guesses | The solve ran out of steps. |
+| a solve can have at most 50 unknowns | Too many names in `Find`. |
+| depends on a calculation edited in Word — resolve it | An equation in the block was edited in Word (see [Solving in Word](#solving-in-word)). |
+
+An error on any equation or on the guess makes the calculation that ends the block fail, and every
+calculation that uses the answer shows "depends on a calculation with an error".
+
+### Solving in Word
+
+A block saves and reopens like any calculation: `Given`, the equations and `Find` come back as
+they were, with the same results. If an equation or `Given` is edited in Word, it is flagged with
+the amber ⚠ as any edited calculation is, and the calculation that ends its block fails with
+"depends on a calculation edited in Word — resolve it" until you restore it or keep Word's
+version.
+
+### Not supported yet
+
+- Inequalities in a block (`≤`, `≥`, `<`, `>`).
+- `Maximize` and `Minimize`, `Odesolve`, symbolic solving and `polyroots`.
+- `root` with a search range, `root(f, x, a, b)`.
+- Vectors or matrices as unknowns. Each unknown is one value; several give a vector.
+- `TOL` and `CTOL`. In WordCraft these are ordinary names.
+
+### Reserved names
+
+`Given`, `Find`, `Minerr` and `root` can't be variable or function names. A document that already
+defined one shows the reserved-name error on that definition, and every calculation that uses the
+name shows "depends on a calculation with an error" until it is renamed: the name never quietly
+changes what it means.
 
 ## Example
 
