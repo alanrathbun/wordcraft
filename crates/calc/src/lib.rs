@@ -21,6 +21,7 @@ mod funcs;
 mod parse;
 mod recalc;
 pub mod render;
+mod solve;
 mod tables;
 
 pub use ast::{Cmp, Expr, Logic, Op, Show, Stmt, defined_name, free_names};
