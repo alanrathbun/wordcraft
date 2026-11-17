@@ -16,8 +16,6 @@ const NEEDS_GIVEN: &str = "an equation needs a Given above it";
 const ONLY_EQUATIONS: &str = "only equations (a == b) can go between Given and Find";
 /// A block that ends with no equation in it.
 const NO_EQUATIONS: &str = "a Given block needs at least one equation";
-/// A `Given` inside a block that is already open.
-const NESTED_GIVEN: &str = "a Given can't go inside another block — end the first one with Find or Minerr";
 
 /// A closed block: the region that ends it and the regions above it that make it up.
 pub(super) struct Block {
@@ -57,11 +55,13 @@ struct Open {
 /// Find the blocks among `regions` (each region's parsed statement, in document order), rewriting
 /// each closing statement into an [`Expr::Solve`] of its block's equations.
 ///
-/// - A `Given` opens a block; one inside an open block is an error.
-/// - Inside a block, each equation (`a == b`) joins it and anything else is an error.
+/// - A `Given` opens a block. One that comes while a block is open leaves that block unended (see
+///   below) and opens a new one.
+/// - Inside a block, each equation (`a == b`) joins it and anything else is an error; a `Find` or
+///   `Minerr` inside an expression is one at once, as it is anywhere ([`crate::eval`]).
 /// - The first statement whose whole right side, or whole expression, is a `Find`/`Minerr` call
-///   ends it. The call's arguments must be names, at least one, and the block must hold at least
-///   one equation. Outside a block such a call is a stray: see [`Resolved::strays`].
+///   ends it. The call's arguments must be names, at least one, each once, and the block must hold
+///   at least one equation. Outside a block such a call is a stray: see [`Resolved::strays`].
 /// - An equation outside a block is an error.
 /// - A `Given` that nothing ends is an error on that `Given` alone: nothing below it is an error
 ///   for being in its block, so the rest of the document keeps working, and its equations show
@@ -94,8 +94,10 @@ pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
                     _ => None,
                 })
                 .collect();
+            let twice = unknowns.as_ref().and_then(|u| u.iter().enumerate().find(|&(k, n)| u[..k].contains(n)).map(|(_, n)| n.clone()));
             match unknowns.filter(|u| !u.is_empty()) {
                 Some(_) if block.equations.is_empty() => out.errors.push((i, syntax(NO_EQUATIONS))),
+                Some(_) if let Some(name) = twice => out.errors.push((i, CalcError::Syntax(format!("{name} is listed twice")))),
                 Some(unknowns) => {
                     *call = Expr::Solve { kind, unknowns, equations: block.equations };
                     out.blocks.push(Block { closing: i, kind, members: block.members });
@@ -108,7 +110,13 @@ pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
             continue;
         }
         match (stmt, &mut open) {
-            (Stmt::Given, None) => open = Some(Open { members: vec![i], ..Open::default() }),
+            (Stmt::Given, block) => {
+                // A block still open has no end: it is unended, and this Given starts another.
+                if let Some(given) = block.take().and_then(|b| b.members.first().copied()) {
+                    out.errors.push((given, syntax(UNCLOSED)));
+                }
+                open = Some(Open { members: vec![i], ..Open::default() });
+            }
             (Stmt::Constraint { lhs, rhs }, Some(block)) => {
                 block.members.push(i);
                 block.equations.push((lhs.clone(), rhs.clone()));
@@ -116,8 +124,12 @@ pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
             (Stmt::Constraint { .. }, None) => out.errors.push((i, syntax(NEEDS_GIVEN))),
             (other, Some(block)) => {
                 block.members.push(i);
-                let message = if matches!(other, Stmt::Given) { NESTED_GIVEN } else { ONLY_EQUATIONS };
-                block.errors.push((i, syntax(message)));
+                // A Find inside an expression is an error whether or not the block is ever ended,
+                // as it is outside a block (evaluating it gives the same error).
+                match nested_solve(other) {
+                    Some(kind) => out.errors.push((i, crate::eval::not_the_whole_side(kind))),
+                    None => block.errors.push((i, syntax(ONLY_EQUATIONS))),
+                }
             }
             (_, None) => {}
         }
@@ -126,6 +138,16 @@ pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
         out.errors.push((given, syntax(UNCLOSED)));
     }
     out
+}
+
+/// The first `Find` or `Minerr` that `stmt` uses (when it isn't a statement that ends a block, so
+/// inside an expression).
+fn nested_solve(stmt: &Stmt) -> Option<SolveKind> {
+    crate::ast::free_names(stmt).iter().find_map(|n| match n.as_str() {
+        "Find" => Some(SolveKind::Find),
+        "Minerr" => Some(SolveKind::Minerr),
+        _ => None,
+    })
 }
 
 /// The `Find(…)` or `Minerr(…)` call that is the whole right side, or the whole expression, of

@@ -2544,15 +2544,14 @@ fn define_many_checks_the_length_and_every_name() {
 #[test]
 fn unresolved_find_errors() {
     let mut env = Env::new();
-    for (src, word) in [
-        ("x_s := Find(x)", "Find"),
-        ("x_s := Minerr(x, y)", "Minerr"),
-        ("Find(x) =", "Find"),
-        ("2 Minerr(x) =", "Minerr"),
-        ("[a_1; a_2] := Find(x, y)", "Find"),
-    ] {
+    for (src, word) in [("x_s := Find(x)", "Find"), ("x_s := Minerr(x, y)", "Minerr"), ("Find(x) =", "Find"), ("[a_1; a_2] := Find(x, y)", "Find")] {
         let e = run(&mut env, src).expect_err(src);
         assert_eq!(syntax_msg(e), format!("{word} must end a Given block"), "{src}");
+    }
+    // Inside an expression, a call can never end a block.
+    for (src, word) in [("2 Minerr(x) =", "Minerr"), ("x_s := Find(x) + 1", "Find"), ("[a_1; a_2] := 2·Find(x, y)", "Find")] {
+        let e = run(&mut env, src).expect_err(src);
+        assert_eq!(syntax_msg(e), format!("{word} must be the whole right side of the line that ends a Given block"), "{src}");
     }
     assert!(env.names().is_empty());
     // Whatever its arguments are, even ones that don't exist.

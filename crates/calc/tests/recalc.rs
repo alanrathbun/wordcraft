@@ -2372,7 +2372,6 @@ fn simple_block() {
 const UNCLOSED: &str = "this Given has no Find or Minerr below it to end its block";
 const NEEDS_GIVEN: &str = "an equation needs a Given above it";
 const ONLY_EQUATIONS: &str = "only equations (a == b) can go between Given and Find";
-const NESTED_GIVEN: &str = "a Given can't go inside another block — end the first one with Find or Minerr";
 
 #[test]
 fn block_errors() {
@@ -2381,11 +2380,12 @@ fn block_errors() {
     let d = solved_doc(&["x := 1", "Given", "x^2 == 2"]);
     assert_eq!(region(&d, 2).0.state, syntax(UNCLOSED));
     shows_nothing(&d, 3);
+    // A second Given leaves the first block unended and starts its own, unended too.
     let d = solved_doc(&["x := 1", "Given", "x^2 == 2", "y := 3", "Given", "z := y + 1 ="]);
     assert_eq!(region(&d, 2).0.state, syntax(UNCLOSED));
     shows_nothing(&d, 3);
     assert_eq!(region(&d, 4).0.state, CalcState::Fresh);
-    assert_eq!(region(&d, 5).0.state, CalcState::Fresh);
+    assert_eq!(region(&d, 5).0.state, syntax(UNCLOSED));
     assert_eq!(shown_number(&d, 6), 4.0);
     let d = solved_doc(&["x := 1", "Given", "x^2 == 2", "y := 3", "z := y + 1 ="]);
     assert_eq!(region(&d, 4).0.state, CalcState::Fresh);
@@ -2414,12 +2414,11 @@ fn block_errors() {
     assert_eq!(region(&d, 2).0.state, syntax(NEEDS_GIVEN));
     assert_eq!(region(&d, 3).0.state, syntax("Find must end a Given block"));
     assert_eq!(region(&d, 4).0.state, err(CalcError::Upstream));
-    // A definition inside a block, a second Given, or an unknown that isn't a name: the block's
-    // result fails, and so does every use of it.
+    // A definition inside a block, or an unknown that isn't a name: the block's result fails, and
+    // so does every use of it.
     for (inside, closing, at, message) in [
         ("y := 2", "x_s := Find(x)", 4, ONLY_EQUATIONS),
         ("x =", "x_s := Find(x)", 4, ONLY_EQUATIONS),
-        ("Given", "x_s := Find(x)", 4, NESTED_GIVEN),
         ("x == 1.5", "x_s := Find(2·x)", 5, "Find's arguments are the unknowns, like Find(x, y)"),
         ("x == 1.5", "x_s := Minerr()", 5, "Minerr's arguments are the unknowns, like Minerr(x, y)"),
     ] {
@@ -2432,6 +2431,14 @@ fn block_errors() {
         shows_nothing(&d, 2);
         shows_nothing(&d, 3);
     }
+    // A second Given before the first block's Find: the first is unended, and the second block,
+    // with no equation of its own, fails, and so does every use of it.
+    let d = solved_doc(&["x := 1", "Given", "x^2 == 2", "Given", "x_s := Find(x)", "z := x_s + 1 ="]);
+    assert_eq!(region(&d, 2).0.state, syntax(UNCLOSED));
+    shows_nothing(&d, 3);
+    shows_nothing(&d, 4);
+    assert_eq!(region(&d, 5).0.state, syntax("a Given block needs at least one equation"));
+    assert_eq!(region(&d, 6).0.state, err(CalcError::Upstream));
     // After a block, a new one may start.
     let d = solved_doc(&["x := 1", "Given", "x^2 == 4", "x_a := Find(x) =", "Given", "x^2 == 9", "x_b := Find(x) ="]);
     let (a, b) = (shown_number(&d, 4), shown_number(&d, 7));
@@ -2685,4 +2692,48 @@ fn a_non_solution_is_never_shown() {
     // From 1e3 the miss is all of the equation's size, and the message says so.
     let d = solved_doc(&["x := 1e3", "root(x^2 + 1, x) ="]);
     assert_eq!(region(&d, 2).0.state, syntax("no solution found near the guesses — the equations are still off by 100%; try other guesses"));
+}
+
+#[test]
+fn an_unknown_listed_twice() {
+    for closing in ["x_s := Find(x, x) =", "[a; b] := Find(x, x)", "x_m := Minerr(y, x, y)"] {
+        let d = solved_doc(&["x := 1", "y := 1", "Given", "x^2 == 2", closing]);
+        let name = if closing.contains("Minerr") { "y" } else { "x" };
+        assert_eq!(region(&d, 5).0.state, syntax(&format!("{name} is listed twice")), "{closing}");
+        shows_nothing(&d, 3);
+    }
+}
+
+#[test]
+fn a_given_before_the_first_block_ends_closes_it_unended() {
+    // A block whose Find is missing: the next Given starts a block of its own, the first Given
+    // has the error, and what is between them works as usual.
+    let d =
+        solved_doc(&["x := 1", "Given", "x^2 == 2", "y := 3", "z := y + 1 =", "w := 1", "Given", "w^2 == 4", "w_s := Find(w) =", "v := w_s + z ="]);
+    assert_eq!(region(&d, 2).0.state, syntax(UNCLOSED));
+    shows_nothing(&d, 3);
+    for id in [4, 6, 7, 8] {
+        assert_eq!(region(&d, id).0.state, CalcState::Fresh, "region {id}");
+    }
+    assert_eq!(shown_number(&d, 5), 4.0);
+    let w_s = shown_number(&d, 9);
+    assert!(sig3(w_s, 2.0) && (w_s * w_s - 4.0).abs() <= 1e-9, "{w_s}");
+    assert!(sig3(shown_number(&d, 10), 6.0));
+}
+
+#[test]
+fn a_find_inside_an_expression() {
+    const WHOLE: &str = "must be the whole right side of the line that ends a Given block";
+    for (line, kind) in [("x_s := 2·Find(x)", "Find"), ("x_s := Minerr(x) + 1", "Minerr"), ("2·Find(x) =", "Find")] {
+        let d = solved_doc(&["x := 1", "Given", "x^2 == 2", line, "z := x_s + 1 ="]);
+        assert_eq!(region(&d, 4).0.state, syntax(&format!("{kind} {WHOLE}")), "{line}");
+        assert_eq!(region(&d, 2).0.state, syntax(UNCLOSED), "{line}");
+        // With a Find below to end the block, the line still says what is wrong with it.
+        let d = solved_doc(&["x := 1", "Given", "x^2 == 2", line, "x_t := Find(x) ="]);
+        assert_eq!(region(&d, 4).0.state, syntax(&format!("{kind} {WHOLE}")), "{line}");
+        assert_eq!(region(&d, 5).0.state, err(CalcError::Upstream), "{line}");
+    }
+    // Outside a block too.
+    let d = solved_doc(&["x := 1", "x_s := 2·Find(x) ="]);
+    assert_eq!(region(&d, 2).0.state, syntax(&format!("Find {WHOLE}")));
 }

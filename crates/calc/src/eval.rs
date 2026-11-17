@@ -308,6 +308,13 @@ pub fn run_stmt(env: &mut Env, s: &Stmt) -> Result<Option<Value>, CalcError> {
 /// [`run_stmt`], counting its work against `pass`: once the pass has done its limit, every
 /// statement is [`CalcError::TooMuchWork`].
 pub(crate) fn run_stmt_in(env: &mut Env, s: &Stmt, pass: &Pass) -> Result<Option<Data>, CalcError> {
+    // A whole right side that is `Find(…)` would end a block; recalculation solves it there, so
+    // here there is none above it.
+    if let Stmt::Eval { expr: e, .. } | Stmt::Define { body: e, .. } | Stmt::DefineMany { body: e, .. } = s
+        && let Some(kind) = whole_solve(e)
+    {
+        return Err(unresolved(kind));
+    }
     match s {
         Stmt::Eval { expr, show } => {
             // Defensive: evaluated strictly, an element's failure is the error where it happens
@@ -395,6 +402,20 @@ fn plural(n: usize, word: &str) -> String {
 /// A `Find` or `Minerr` that no `Given` block above it solves.
 pub(crate) fn unresolved(kind: SolveKind) -> CalcError {
     CalcError::Syntax(format!("{} must end a Given block", kind.name()))
+}
+
+/// A `Find` or `Minerr` inside an expression, which can never end a block.
+pub(crate) fn not_the_whole_side(kind: SolveKind) -> CalcError {
+    CalcError::Syntax(format!("{} must be the whole right side of the line that ends a Given block", kind.name()))
+}
+
+/// The `Find` or `Minerr` that is the whole of `e`, if it is one.
+fn whole_solve(e: &Expr) -> Option<SolveKind> {
+    match e {
+        Expr::Call(name, _) if name == "Find" => Some(SolveKind::Find),
+        Expr::Call(name, _) if name == "Minerr" => Some(SolveKind::Minerr),
+        _ => None,
+    }
 }
 
 /// What a solve that found nothing is, as the error shown to the author.
@@ -2001,10 +2022,11 @@ fn call(cx: &Cx<'_>, fr: &Frame<'_>, name: &str, args: &[Expr], depth: usize) ->
         };
         return solve_block(cx, fr, SolveKind::Find, std::slice::from_ref(unknown), &[(expr, None)], depth);
     }
-    // A solve that recalculation didn't resolve: no `Given` block above it.
+    // A solve that recalculation didn't resolve. Run on its own, a statement whose whole right side
+    // is the call has no block above it ([`run_stmt_in`]); one inside an expression never ends one.
     match name {
-        "Find" => return Err(unresolved(SolveKind::Find)),
-        "Minerr" => return Err(unresolved(SolveKind::Minerr)),
+        "Find" => return Err(not_the_whole_side(SolveKind::Find)),
+        "Minerr" => return Err(not_the_whole_side(SolveKind::Minerr)),
         _ => {}
     }
     // Resolve what is being called before evaluating the arguments, so a missing name is reported
