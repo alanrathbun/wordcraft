@@ -756,6 +756,9 @@ unit. It is the value the solve starts from, and it sets the unknown's dimension
 - A guess of zero is fine (`V_1 := 0 ft/sec`).
 - Inside a function, an unknown that is also one of the function's parameters starts from the
   argument it was called with, as in Mathcad: `q(x) := root(x^2 − 2, x)` starts from `x`.
+- A function called from the equations sees the guess, not the unknown: with `h(a) := a + x`,
+  the equation `h(1) == 5` reads the document's `x`, whatever value the solve is trying. Write
+  the unknown into the equation itself, or pass it in (`h(1, x)` with `h(a, x) := a + x`).
 
 ### Several unknowns
 
@@ -851,17 +854,29 @@ significant figure by being more exact.
 | Setting | Value |
 | --- | --- |
 | An equation holds when its two sides differ by no more than | 1e-10 of the equation's scale |
-| The equation's scale | the larger of the two sides' sizes, at the starting values and at the answer |
+| The equation's scale, at the answer | the largest of: each side's size; how much the difference of the sides changes when each unknown changes by its own size |
+| An unknown's own size | its size at the answer, but at least 1e-10 of its starting value (1e-10 when that is 0) |
 | The most steps one solve takes (`MAX_SOLVE_STEPS`) | 200 |
 | The most unknowns in one solve | 50 |
 
-The scale makes the test work the same in psi or in Pa, and keeps `… == 0` meaningful, where one
-side is exactly 0. If both sides are 0 at the starting values and at the answer, the equation
-holds.
+The scale is measured at the answer only, never at the starting values, so a difference that
+looks small next to huge sides at the guess (or next to a huge guess) doesn't pass. The scale
+makes the test work the same in psi or in Pa, and keeps `… == 0` and `root` meaningful, where
+one side is exactly 0: there the sides are judged against how much the unknowns move them. An
+unknown that has gone to 0 is measured against its starting value, so a root at 0 still holds.
+Two more rules keep a near miss from passing: where the solve stopped because no change of the
+unknowns makes the sides any closer (equations that contradict each other), only the sides'
+own sizes count; and if the sides are both 0 and nothing moves them, the equation holds only
+when they are equal.
+
+If `Find` runs out of steps (200) at a point where every equation already holds, it returns that
+point; otherwise it is the "didn't converge" error.
 
 `Find` checks every equation at its answer before it returns, so a result is never shown for
 equations that aren't satisfied. Every try of the equations also counts against the limit on a
-document's work, so a solve can't freeze the document.
+document's work, so a solve can't freeze the document: a solve that reaches that limit shows the
+usual "too complex to calculate" error (or "too complex", for one nested too deeply), not "didn't
+converge".
 
 To check a result by hand, put the answer back into an equation: `lhs − rhs =` after the block,
 using the name you gave the answer. WordCraft's own tests check Mathcad's saved results to three
@@ -874,17 +889,27 @@ figure of Mathcad's, so 207.6 ft passes against 207.61 ft and 208.2 ft fails.
 | --- | --- |
 | only equations (a == b) can go between Given and Find | A calculation in the block that isn't an equation. It shows on that calculation, once the block closes. |
 | an equation needs a Given above it | An `==` calculation with no open block above it. |
-| a Given can't go inside another block — end the first one with Find or Minerr | A second `Given` before the first block has ended. |
-| this Given has no Find or Minerr below it to end its block | A `Given` that nothing ends. It shows on the `Given` alone, and the calculations below it work as usual. |
+| this Given has no Find or Minerr below it to end its block | A `Given` that nothing ends, before the end of the document or the next `Given`. It shows on the `Given` alone: other calculations below it work as usual, and its equations show nothing. A second `Given` starts a block of its own. |
 | a Given block needs at least one equation | `Given` followed straight by `Find`. |
-| Find must end a Given block | A `Find` or `Minerr` with no `Given` above it. |
+| Find must end a Given block | A `Find` with no `Given` above it. |
+| Minerr must end a Given block | A `Minerr` with no `Given` above it. |
+| Find must be the whole right side of the line that ends a Given block | `Find` (or `Minerr`) inside an expression, like `x_s := 2·Find(x)`. Solve first, then use the answer: `x_s := Find(x)`, then `2·x_s`. |
 | Find's arguments are the unknowns, like Find(x, y) | `Find` was given something other than names. |
+| x is listed twice | The same unknown appears twice in `Find(…)` or `Minerr(…)`. |
 | give f a starting value | The unknown `f` has no definition to start from. |
-| f's starting value must be one number — define it like f := 1 | The definition is a vector or a function, not one number. |
+| f's starting value must be one number — define it like f := 1 | The definition is a vector, not one number. |
+| f is a function — call it like f(x) | The unknown's name is a function, not a number to start from. |
 | a solve works on single numbers — a vector can't be an unknown or a side of an equation | An unknown or a side of an equation is a vector. |
-| no solution found near the guesses — the equations are still off by …; try other guesses | The solve stopped where an equation still doesn't hold. The message says by how much. Try other starting values. |
+| a Find with several unknowns takes single values — it can't be called with a vector | A block with several unknowns, used as a function, was called with a vector (see [Blocks as functions](#blocks-as-functions)). |
+| equation 2: … | The second equation of the block (counted from 1, in document order) has a unit error, like psi on one side and ft on the other. It shows on the calculation that ends the block. |
+| [a; b] takes a column of 2 values, but the right side has 3 | The names on the left of `[a; b] := …` don't match the length of the column on the right. |
+| no solution found near the guesses — the equations are still off by …; try other guesses | The solve stopped where an equation still doesn't hold. The message says by how much, against the equation's scale (see [Accuracy](#accuracy)). Try other starting values. `root` shows the same message. |
 | the solve didn't converge in N steps — try other guesses | The solve ran out of steps. |
+| root expects 2 argument(s) | `root` takes the expression and the unknown, `root(x^2 − 2, x)`. |
+| root's second argument is the unknown, like root(x^2 − 2, x) | `root`'s second argument isn't a name. |
 | a solve can have at most 50 unknowns | Too many names in `Find`. |
+| too complex to calculate — the document's calculations need more work than one recalculation allows | The solve, with the rest of the document, needs more work than one recalculation may do. |
+| too complex | The solve is nested too deeply (a block used as a function inside a block, many levels down). |
 | depends on a calculation edited in Word — resolve it | An equation in the block was edited in Word (see [Solving in Word](#solving-in-word)). |
 
 An error on any equation or on the guess makes the calculation that ends the block fail, and every

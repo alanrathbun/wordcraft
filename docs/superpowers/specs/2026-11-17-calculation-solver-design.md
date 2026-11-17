@@ -83,7 +83,10 @@ lets WordCraft do that iteration.
   - A `Given` with no closing region is an error on `Given`.
   - A `Find` or `Minerr` with no open block is an error.
   - So is an equation region outside a block: "an equation needs a Given above it".
-  - A `Given` inside an open block is an error.
+  - A `Given` that comes while a block is open (my call) leaves that block unended: the open
+    block's `Given` gets the unclosed-block error, the errors of its other members are dropped,
+    and a new block opens at the second `Given`. A missing `Find` then fails only its own
+    `Given`, not the next block.
 - **Ignored regions.** Tracked-deleted regions are ignored: they neither open, close nor join a
   block.
 - **Edited in Word.** If a region in a block was edited in Word, its closing region fails the way
@@ -167,12 +170,24 @@ one unit in that graph. Its closing region depends on:
 - **When an equation holds.** An equation counts as holding when its two sides agree to a small
   relative tolerance, so the test works the same in psi or in Pa. The builder picks the exact
   value and states it in the guide.
-- **The equation's scale (my call).** The tolerance is relative to the equation's scale: the larger
-  of the two sides' sizes at the current point and at the guesses. This keeps `… == 0` and `root`
-  working, where one side is exactly 0.
-  - Example: for `x^2 − 2 == 0` with guess `x := 1`, the scale is at least |1 − 2| = 1, so the
-    answer must make the left side 0 to that tolerance times 1.
-  - If both sides are 0 at the guesses and at the answer, the equation holds.
+- **The equation's scale (my call).** "Holds" is judged at the answer only, never at the guesses
+  or a point passed through. Equation i's scale there is
+  max(|lhsᵢ|, |rhsᵢ|, Σⱼ |∂(lhsᵢ − rhsᵢ)/∂xⱼ| · sizeⱼ), the Jacobian measured at the answer. An
+  equation holds when |lhsᵢ − rhsᵢ| ≤ 1e-10 · scaleᵢ. This keeps `… == 0` and `root` working,
+  where one side is exactly 0: the sides are judged against how much the unknowns move them.
+  - sizeⱼ is the unknown's size at the answer, |xⱼ|, but at least 1e-10 of its guess (1e-10 when
+    the guess is 0), so an unknown that has gone to 0 is measured against its guess.
+    - The final review's ruling had sizeⱼ = |guessⱼ|. Measured against the guess's size, a huge
+      guess passed non-solutions: `x^2 == −1` from 1e9 returned −0.0037, and `x == 1, x == 3`
+      from 1e12 returned 2. The answer's own size, floored at 1e-10 of the guess, refuses
+      those and still passes a root at 0.
+  - Where the solve stopped because no move of the unknowns reduces the differences (a
+    least-squares minimum, as with equations that contradict each other), only the sides' sizes
+    count.
+  - A scale of 0 (both sides 0 and nothing moves them) holds only when the sides are equal.
+  - The iteration may scale however converges best; only this check decides.
+  - The no-solution message reports the worst miss against this scale: as a percentage from 0.1%
+    up, else as "x.xe-n of their size".
 - **Unknowns against equations (my call).** The solver handles any number of equations against
   any number of unknowns, as a least-squares problem. That covers redundant but consistent
   equations, as Mathcad's `Find` does.
@@ -191,8 +206,12 @@ one unit in that graph. Its closing region depends on:
 
 - **Counted work.** Every evaluation of the equations during a solve counts against the
   recalculation's existing work limit. A solve also has an iteration cap.
-- **Hitting a limit.** A solve that hits either limit is an error on its closing region: "the
-  solve didn't converge in N steps — try other guesses". It never hangs the document.
+- **Hitting a limit.** A solve that hits either limit is an error on its closing region, and
+  never hangs the document.
+  - The step cap gives "the solve didn't converge in N steps — try other guesses", unless every
+    equation already holds at the point reached. `Find` then returns that point.
+  - The work limit keeps the existing messages: "too complex to calculate — …" (or "too complex"
+    for nesting too deep).
 - **Calls over vectors.** Per-element calls each charge their own work.
 
 ## Display and Word
