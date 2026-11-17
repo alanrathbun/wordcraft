@@ -154,8 +154,16 @@ one unit in that graph. Its closing region depends on:
 
 - **How exact.** WordCraft solves to nearly full double precision. Mathcad stops at its default
   tolerance of 0.001, so a WordCraft answer may differ from a Mathcad saved result in the 4th or
-  5th significant digit, by being more exact. Tests against Mathcad's saved results use a relative
-  tolerance of 1e-3, and say so.
+  5th significant digit, by being more exact.
+- **The user's verification standard.** The user's procedure requires that a result can be checked
+  with a handheld calculator, and that it agrees to three significant figures.
+  - Tests against Mathcad's saved results therefore pass when the two values agree to three
+    significant figures. That means they differ by no more than half a unit in the third
+    significant figure of Mathcad's value. For example, 207.6 ft passes against 207.61 ft, and
+    208.2 ft fails.
+  - The importer's result check will use the same standard.
+  - Each solver test also substitutes the answer back into its equations and checks that they
+    hold. That is the calculator check, done in code.
 - **When an equation holds.** An equation counts as holding when its two sides agree to a small
   relative tolerance, so the test works the same in psi or in Pa. The builder picks the exact
   value and states it in the guide.
@@ -222,7 +230,8 @@ The new names need no new symbols. `Given`, `Find`, `Minerr` and `root` are type
   may read them to transcribe whole inputs and saved results into tests. A test never reads the
   drive itself.
   - `Mathcad Verification Simple Pump Model.xmcd`: the Colebrook friction factor as a function,
-    and the pump operating point `Q_op := Find(Q)` with `Head_pump(Q_op) = 207.60972913844549 ft`.
+    and the pump operating point `Q_op := Find(Q)` with `Head_pump(Q_op) = 207.60972913844549 ft`,
+    checked to three significant figures.
   - At least one saved block with three unknowns.
   - The builder transcribes the inputs and saved results.
 - **A Word round trip** of a document with a block.
