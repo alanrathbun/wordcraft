@@ -2479,9 +2479,10 @@ fn reserved_solver_names() {
     }
     // A parameter is a name too.
     assert_eq!(err("f(Given) := 1"), CalcError::ReservedName("Given".into()));
-    // `Given` and `root` can't be called; `Find` and `Minerr` say what they need.
+    // `Given` can't be called, `root` is a call of its own (two arguments), and `Find` and `Minerr`
+    // say what they need.
     assert!(syntax_msg(err("Given(1) =")).contains("isn't a function"));
-    assert!(syntax_msg(err("root(1) =")).contains("isn't a function"));
+    assert_eq!(err("root(1) ="), CalcError::Arity("root".into(), 2));
     // Names that merely contain one are free.
     for ok in ["Given_1", "Finder", "roots", "find", "given"] {
         assert_eq!(check_name(ok), Ok(()), "{ok}");
@@ -2560,17 +2561,6 @@ fn unresolved_find_errors() {
 }
 
 #[test]
-fn a_resolved_solve_expression_is_unresolved_until_recalc_builds_it() {
-    let solve = |kind| Expr::Solve { kind, unknowns: vec!["x".into()], equations: vec![(Expr::Name("x".into()), Expr::Num(1.0))] };
-    let mut env = Env::new();
-    for (kind, word) in [(SolveKind::Find, "Find"), (SolveKind::Minerr, "Minerr")] {
-        let stmt = Stmt::Define { name: "x_s".into(), index: None, params: vec![], body: solve(kind), show: None };
-        assert_eq!(syntax_msg(run_stmt(&mut env, &stmt).expect_err("not solved here")), format!("{word} must end a Given block"));
-        assert_eq!(syntax_msg(eval_expr(&env, &solve(kind)).expect_err("not solved here")), format!("{word} must end a Given block"));
-    }
-}
-
-#[test]
 fn given_and_constraint_run_quietly() {
     let mut env = Env::new();
     // The sides of an equation are not even evaluated: they may name the unknown.
@@ -2578,4 +2568,293 @@ fn given_and_constraint_run_quietly() {
         assert_eq!(run_stmt_in(&mut env, &parse(src).expect(src), &Pass::new(u64::MAX)).expect(src).map(|d| d.value()), None, "{src}");
     }
     assert!(env.names().is_empty());
+}
+
+/// Whether `a` agrees with Mathcad's `b` to three significant figures: `|a − b| ≤ 0.5·10^(⌊log10|b|⌋ − 2)`.
+pub(crate) fn sig3(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 0.5 * 10f64.powi(b.abs().log10().floor() as i32 - 2)
+}
+
+/// A solve block as recalculation builds it: `eqs` are `lhs == rhs` sources.
+fn solve_expr(kind: SolveKind, unknowns: &[&str], eqs: &[&str]) -> Expr {
+    let equations = eqs
+        .iter()
+        .map(|src| match parse(src).unwrap_or_else(|e| panic!("{src:?} did not parse: {e}")) {
+            Stmt::Constraint { lhs, rhs } => (lhs, rhs),
+            other => panic!("{src:?} is not an equation: {other:?}"),
+        })
+        .collect();
+    Expr::Solve { kind, unknowns: unknowns.iter().map(|n| (*n).to_string()).collect(), equations }
+}
+
+/// Find `unknowns` from `eqs` in `env`.
+fn find(env: &Env, unknowns: &[&str], eqs: &[&str]) -> Result<Value, CalcError> {
+    eval_expr(env, &solve_expr(SolveKind::Find, unknowns, eqs))
+}
+
+fn env_with(defs: &[&str]) -> Env {
+    let mut env = Env::new();
+    for d in defs {
+        run(&mut env, d).unwrap_or_else(|e| panic!("{d:?}: {e}"));
+    }
+    env
+}
+
+fn values_of(v: Value) -> Vec<f64> {
+    match v {
+        Value::One(q) => vec![q.value],
+        Value::Grid { items, .. } => items.iter().map(|q| q.value).collect(),
+        other => panic!("expected numbers, got {other:?}"),
+    }
+}
+
+#[test]
+fn sig3_is_three_significant_figures() {
+    assert!(sig3(0.014988971068715593, 0.01498897));
+    assert!(sig3(0.01499, 0.014988971068715593));
+    assert!(!sig3(0.0151, 0.014988971068715593));
+    assert!(sig3(1230.0, 1231.0) && !sig3(1240.0, 1231.0));
+}
+
+#[test]
+fn find_with_units() {
+    let env = env_with(&["x := 1 in"]);
+    let v = find(&env, &["x"], &["x^2 == 2 in^2"]).expect("solves");
+    let Value::One(q) = v else { panic!("one value expected, got {v:?}") };
+    // The answer has the guess's dimension, in SI.
+    assert_eq!(q.dim, Dim::LENGTH);
+    let root2_in = 2f64.sqrt() * 0.0254;
+    assert!(sig3(q.value, root2_in), "{} vs {root2_in}", q.value);
+    // The equation holds.
+    assert!((q.value * q.value - 2.0 * 0.0254 * 0.0254).abs() <= 1e-9 * 2.0 * 0.0254 * 0.0254);
+}
+
+#[test]
+fn find_two_unknowns_is_a_column_in_order() {
+    let env = env_with(&["x := 1", "y := 1"]);
+    let eqs = ["x + y == 3", "x - y == 1"];
+    let v = find(&env, &["x", "y"], &eqs).expect("solves");
+    assert!(matches!(&v, Value::Grid { rows: 2, cols: 1, .. }), "{v:?}");
+    let xy = values_of(v);
+    assert!(sig3(xy[0], 2.0) && sig3(xy[1], 1.0), "{xy:?}");
+    assert!((xy[0] + xy[1] - 3.0).abs() < 1e-9 && (xy[0] - xy[1] - 1.0).abs() < 1e-9);
+    // The order follows the unknowns' names.
+    let yx = values_of(find(&env, &["y", "x"], &eqs).expect("solves"));
+    assert!(sig3(yx[0], 1.0) && sig3(yx[1], 2.0), "{yx:?}");
+}
+
+#[test]
+fn missing_guess_is_asked_for() {
+    let env = env_with(&["y := 1"]);
+    assert_eq!(syntax_msg(find(&env, &["x"], &["x^2 == 2"]).expect_err("no guess")), "give x a starting value");
+    // Every unknown needs one.
+    assert_eq!(syntax_msg(find(&env, &["y", "z"], &["y + z == 2"]).expect_err("no guess")), "give z a starting value");
+}
+
+#[test]
+fn guess_must_be_one_number() {
+    for guess in ["x := [1, 2]", "x := \"one\""] {
+        let env = env_with(&[guess]);
+        let m = syntax_msg(find(&env, &["x"], &["x^2 == 2"]).expect_err(guess));
+        assert!(m.contains("x's starting value must be one number"), "{guess}: {m}");
+    }
+}
+
+#[test]
+fn equation_unit_mismatch() {
+    let env = env_with(&["p := 1 psi"]);
+    assert!(matches!(find(&env, &["p"], &["p == 3 ft"]), Err(CalcError::Unit(UnitError::Mismatch { .. }))));
+}
+
+#[test]
+fn an_equation_side_is_one_number() {
+    let env = env_with(&["x := 1", "v := [1, 2]"]);
+    let m = syntax_msg(find(&env, &["x"], &["x == v"]).expect_err("a vector side"));
+    assert!(m.contains("single numbers"), "{m}");
+}
+
+#[test]
+fn guess_is_untouched() {
+    let mut env = env_with(&["x := 1 in"]);
+    find(&env, &["x"], &["x^2 == 2 in^2"]).expect("solves");
+    let q = shown(&mut env, "x =");
+    close(q, 0.0254, Dim::LENGTH);
+}
+
+#[test]
+fn a_guess_of_zero_solves() {
+    let env = env_with(&["x := 0"]);
+    let x = values_of(find(&env, &["x"], &["x^2 + x == 2"]).expect("solves"))[0];
+    // From 0 the nearer root is 1 (the other is −2).
+    assert!(sig3(x, 1.0) || sig3(x, -2.0), "{x}");
+    assert!((x * x + x - 2.0).abs() < 1e-9);
+}
+
+#[test]
+fn nonfinite_at_the_guess_is_an_error() {
+    let env = env_with(&["x := 0"]);
+    assert_eq!(find(&env, &["x"], &["1/x == 1"]), Err(CalcError::NonFinite));
+}
+
+#[test]
+fn nonfinite_at_a_trial_point_is_only_a_bad_trial() {
+    // From 4 the first Newton step lands on a negative number, where sqrt is not finite.
+    let env = env_with(&["x := 4"]);
+    let x = values_of(find(&env, &["x"], &["sqrt(x) == 0.5"]).expect("solves"))[0];
+    assert!(sig3(x, 0.25), "{x}");
+}
+
+#[test]
+fn minerr_takes_the_nearest() {
+    let env = env_with(&["x := 1"]);
+    let v = eval_expr(&env, &solve_expr(SolveKind::Minerr, &["x"], &["x == 1", "x == 3"])).expect("minimizes");
+    assert!(sig3(values_of(v)[0], 2.0));
+}
+
+#[test]
+fn root_form() {
+    let mut env = env_with(&["x := 1"]);
+    let q = shown(&mut env, "root(x^2 − 2, x) =");
+    assert!(sig3(q.value, 2f64.sqrt()), "{}", q.value);
+    assert!((q.value * q.value - 2.0).abs() < 1e-9);
+    // In a function, the parameters are visible; the guess is still the document's.
+    run(&mut env, "g2(a) := root(x^2 − a, x)").expect("defines");
+    assert!(sig3(shown(&mut env, "g2(9) =").value, 3.0));
+    assert!(sig3(shown(&mut env, "g2(16) =").value, 4.0));
+    // The guess is untouched.
+    close(shown(&mut env, "x ="), 1.0, Dim::ONE);
+}
+
+#[test]
+fn root_with_units() {
+    let mut env = env_with(&["x := 1 in"]);
+    let q = shown(&mut env, "root(x^2 − 2 in^2, x) =");
+    assert_eq!(q.dim, Dim::LENGTH);
+    assert!(sig3(q.value, 2f64.sqrt() * 0.0254), "{}", q.value);
+}
+
+#[test]
+fn root_arity_and_unknown() {
+    let mut env = env_with(&["x := 1"]);
+    for src in ["root(x) =", "root(x, x, x) =", "root() ="] {
+        assert_eq!(run(&mut env, src), Err(CalcError::Arity("root".into(), 2)), "{src}");
+    }
+    let m = syntax_msg(run(&mut env, "root(x^2 − 2, 3) =").expect_err("not a name"));
+    assert!(m.contains("the unknown"), "{m}");
+}
+
+#[test]
+fn root_without_a_solution() {
+    let mut env = env_with(&["x := 1"]);
+    let m = err_in(&mut env, "root(x^2 + 1, x) =");
+    assert!(m.contains("no solution found near the guesses"), "{m}");
+}
+
+#[test]
+fn no_solution_message() {
+    let env = env_with(&["x := 1"]);
+    let m = find(&env, &["x"], &["x^2 == -1"]).expect_err("no real root").to_string();
+    assert!(m.starts_with("no solution found near the guesses — the equations are still off by "), "{m}");
+    assert!(m.ends_with("; try other guesses"), "{m}");
+}
+
+#[test]
+fn failures_have_their_messages() {
+    use crate::solve::Failure;
+    assert_eq!(super::solve_failure(Failure::NotConverged { steps: 200 }).to_string(), "the solve didn't converge in 200 steps — try other guesses");
+    assert_eq!(super::solve_failure(Failure::NonFinite), CalcError::NonFinite);
+    let off = |worst| super::solve_failure(Failure::NoSolution { worst }).to_string();
+    assert_eq!(off(1.0), "no solution found near the guesses — the equations are still off by 100%; try other guesses");
+    assert_eq!(off(0.0345), "no solution found near the guesses — the equations are still off by 3.5%; try other guesses");
+    assert_eq!(off(0.25), "no solution found near the guesses — the equations are still off by 25%; try other guesses");
+    assert_eq!(off(3.0e-7), "no solution found near the guesses — the equations are still off by 3.0e-7 of their size; try other guesses");
+}
+
+#[test]
+fn solve_counts_work() {
+    let mut env = env_with(&["x := 1"]);
+    let stmt = parse("root(x^2 − 2, x) =").expect("parses");
+    assert_eq!(run_stmt_in(&mut env, &stmt, &Pass::new(40)), Err(CalcError::TooMuchWork));
+    // With room, the same statement works and its work grows with the iterations.
+    let pass = Pass::new(u64::MAX);
+    assert!(run_stmt_in(&mut env, &stmt, &pass).is_ok());
+    assert!(pass.spent() > 40, "{}", pass.spent());
+}
+
+/// The pump worksheet's Colebrook block as the function `f_turb(Rn, ε_r) := Find(f_t)`.
+fn pump_env() -> Env {
+    let mut env = env_with(&["f_t := 0.1"]);
+    let body = solve_expr(SolveKind::Find, &["f_t"], &["1/√f_t == −2·log(ε_r/3.7 + 2.51/(Rn·√f_t))"]);
+    env.define_fn("f_turb", vec!["Rn".into(), "ε_r".into()], body);
+    env
+}
+
+#[test]
+fn block_as_function() {
+    let mut env = pump_env();
+    let (rn, eps) = (955_288.768_467_370_2_f64, 0.000_225_535_647_162_009_8_f64);
+    let f = shown(&mut env, "f_turb(955288.76846737019, 0.00022553564716200979) =");
+    assert_eq!(f.dim, Dim::ONE);
+    // Mathcad's saved value in Mathcad Verification Simple Pump Model.xmcd.
+    assert!(sig3(f.value, 0.014988971068715593), "{}", f.value);
+    // The equation holds.
+    let (lhs, rhs) = (1.0 / f.value.sqrt(), -2.0 * (eps / 3.7 + 2.51 / (rn * f.value.sqrt())).log10());
+    assert!((lhs - rhs).abs() <= 1e-9 * lhs.abs(), "{lhs} vs {rhs}");
+    // The guess is still the guess.
+    close(shown(&mut env, "f_t ="), 0.1, Dim::ONE);
+}
+
+fn square_env() -> Env {
+    let mut env = env_with(&["x := 1"]);
+    env.define_fn("s", vec!["a".into()], solve_expr(SolveKind::Find, &["x"], &["x^2 == a"]));
+    env
+}
+
+#[test]
+fn block_function_over_vector() {
+    let mut env = square_env();
+    let v = vector_in(&mut env, "s([4; 9]) =");
+    assert!(sig3(v[0], 2.0) && sig3(v[1], 3.0), "{v:?}");
+    assert!((v[0] * v[0] - 4.0).abs() < 1e-9 && (v[1] * v[1] - 9.0).abs() < 1e-9);
+    // A single call is a single value, as before.
+    assert!(sig3(shown(&mut env, "s(25) =").value, 5.0));
+    // Strict: the error names the element that has no solution, counted from the origin.
+    let m = err_in(&mut env, "s([4; −1]) =");
+    assert!(m.starts_with("element 1: no solution found near the guesses"), "{m}");
+    env.set_origin(1);
+    let m = err_in(&mut env, "s([4; −1]) =");
+    assert!(m.starts_with("element 2: no solution found near the guesses"), "{m}");
+}
+
+#[test]
+fn block_function_per_element_in_cases() {
+    let mut env = square_env();
+    run(&mut env, "v := [4; −1; 9]").expect("defines");
+    // Only the elements that pick the branch can fail in it.
+    let v = vector_in(&mut env, "y := s(v) if v > 0, 0 otherwise =");
+    assert!(sig3(v[0], 2.0) && v[1] == 0.0 && sig3(v[2], 3.0), "{v:?}");
+    // Picked by the failing element, it is that element's error.
+    let m = err_in(&mut env, "z := s(v) if v > −5, 0 otherwise =");
+    assert!(m.starts_with("element 1: no solution found near the guesses"), "{m}");
+}
+
+#[test]
+fn block_function_broadcasts_arguments() {
+    let mut env = env_with(&["x := 1"]);
+    env.define_fn("t", vec!["a".into(), "b".into()], solve_expr(SolveKind::Find, &["x"], &["x^2 == a·b"]));
+    let v = vector_in(&mut env, "t([1; 4], 4) =");
+    assert!(sig3(v[0], 2.0) && sig3(v[1], 4.0), "{v:?}");
+    let v = vector_in(&mut env, "t(4, [1; 9]) =");
+    assert!(sig3(v[0], 2.0) && sig3(v[1], 6.0), "{v:?}");
+    assert!(matches!(run(&mut env, "t([1; 4], [1; 2; 3]) ="), Err(CalcError::Shape { .. })));
+}
+
+#[test]
+fn block_function_with_several_unknowns_takes_no_vector() {
+    let mut env = env_with(&["x := 1", "y := 1"]);
+    env.define_fn("h", vec!["a".into()], solve_expr(SolveKind::Find, &["x", "y"], &["x + y == a", "x - y == 1"]));
+    let v = vector_in(&mut env, "h(3) =");
+    assert!(sig3(v[0], 2.0) && sig3(v[1], 1.0), "{v:?}");
+    let m = syntax_msg(run(&mut env, "h([3; 5]) =").expect_err("a vector"));
+    assert!(m.contains("several unknowns"), "{m}");
 }

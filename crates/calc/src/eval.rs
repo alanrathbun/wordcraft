@@ -17,6 +17,7 @@ use crate::array::{self, Data, Grid, MAX_ELEMENTS};
 use crate::array_funcs::{self, nearly_equal};
 use crate::funcs::{self, unit};
 use crate::parse::is_keyword;
+use crate::solve::{self, Failure, Mode};
 use crate::{CalcError, Cmp, Expr, Logic, Op, Show, SolveKind, Stmt, Value};
 use craft_units::{Dim, Precision, Quantity, Scale, UnitError, UnitSystem, lookup, parse_unit};
 use std::borrow::Cow;
@@ -396,6 +397,30 @@ fn unresolved(kind: SolveKind) -> CalcError {
     CalcError::Syntax(format!("{} must end a Given block", kind.name()))
 }
 
+/// What a solve that found nothing is, as the error shown to the author.
+fn solve_failure(failure: Failure) -> CalcError {
+    match failure {
+        Failure::NoSolution { worst } => {
+            CalcError::Syntax(format!("no solution found near the guesses — the equations are still off by {}; try other guesses", off_by(worst)))
+        }
+        Failure::NotConverged { steps } => CalcError::Syntax(format!("the solve didn't converge in {steps} steps — try other guesses")),
+        Failure::NonFinite => CalcError::NonFinite,
+    }
+}
+
+/// How far off the equations still are, from the largest relative residual `worst`: as a percentage
+/// with two significant figures when that reads naturally, else as the plain relative amount.
+fn off_by(worst: f64) -> String {
+    if (0.001..1e6).contains(&worst) {
+        let percent = worst * 100.0;
+        // Two significant figures: one decimal place less than the digits before the point leave.
+        let places = (1.0 - percent.log10().floor()).clamp(0.0, 3.0) as usize;
+        format!("{percent:.places$}%")
+    } else {
+        format!("{worst:.1e} of their size")
+    }
+}
+
 /// A `= ? unit` must be a unit of the value's dimension (of every element's, for a grid).
 fn check_show(env: &Env, show: &Show, v: &Data) -> Result<(), CalcError> {
     match &show.unit {
@@ -596,8 +621,175 @@ fn eval(cx: &Cx<'_>, fr: &Frame<'_>, e: &Expr, depth: usize) -> Result<Data, Cal
         Expr::Sum { index, first, second, last, body } => sum(cx, fr, index, (first, second.as_deref(), last), body, depth),
         // A range is evaluated only as the whole right side of a variable's definition.
         Expr::Range { .. } => Err(range_only_defines_a_variable()),
-        // Recalculation solves a block before it is evaluated; one that gets here has no block.
-        Expr::Solve { kind, .. } => Err(unresolved(*kind)),
+        Expr::Solve { kind, unknowns, equations } => {
+            let equations: Vec<(&Expr, Option<&Expr>)> = equations.iter().map(|(lhs, rhs)| (lhs, Some(rhs))).collect();
+            solve_block(cx, fr, *kind, unknowns, &equations, depth)
+        }
+    }
+}
+
+/// The value of the unknown `name` the solve starts from: a document-wide definition, one number
+/// with or without a unit (an absolute temperature stays one).
+fn guess(cx: &Cx<'_>, name: &str) -> Result<Val, CalcError> {
+    match cx.env.entries.get(name) {
+        Some(Entry::Var(Data::One(v))) => Ok(*v),
+        Some(Entry::Var(_)) => Err(CalcError::Syntax(format!("{name}'s starting value must be one number — define it like {name} := 1"))),
+        Some(Entry::Failed) => Err(CalcError::Upstream),
+        Some(Entry::Func { .. }) => Err(not_a_value(name)),
+        None => Err(CalcError::Syntax(format!("give {name} a starting value"))),
+    }
+}
+
+/// Solve `equations` for `unknowns`, starting from the unknowns' guesses (global definitions, which
+/// are left as they are): one value for one unknown, a column of them in the unknowns' order for
+/// several. Each equation is a pair of sides, which must be single numbers of one dimension; a
+/// right side of `None` is zero (of the left side's dimension). The equations are worked out in a
+/// scope that binds the unknowns to a trial point over the caller's scope `fr`, so they may name a
+/// function's parameters. The answer has the dimension of each guess.
+///
+/// Every trial point is a step of the pass's work, besides the nodes of the equations. A trial
+/// point where an equation is not a finite number (`√f` for negative `f`) is just a bad trial.
+// Not inlined, so the recursive `eval` frame stays small (its depth is bounded by `MAX_EVAL_DEPTH`).
+#[inline(never)]
+fn solve_block(
+    cx: &Cx<'_>,
+    fr: &Frame<'_>,
+    kind: SolveKind,
+    unknowns: &[String],
+    equations: &[(&Expr, Option<&Expr>)],
+    depth: usize,
+) -> Result<Data, CalcError> {
+    let guesses = unknowns.iter().map(|n| guess(cx, n)).collect::<Result<Vec<Val>, _>>()?;
+    let start: Vec<f64> = guesses.iter().map(|g| g.q.value).collect();
+    let mode = match kind {
+        SolveKind::Find => Mode::Find,
+        SolveKind::Minerr => Mode::Minerr,
+    };
+    let mut sides = |x: &[f64]| -> Result<Vec<(f64, f64)>, CalcError> {
+        cx.pass.charge(1)?;
+        let trial: Vec<Data> = x.iter().zip(&guesses).map(|(&v, g)| Data::One(Val { q: Quantity::new(v, g.q.dim), t: g.t })).collect();
+        let scope = Frame { names: unknowns, values: &trial, calls: fr.calls, parent: Some(fr) };
+        match equation_sides(cx, &scope, equations, depth) {
+            Err(CalcError::NonFinite) => Ok(vec![(f64::NAN, f64::NAN); equations.len()]),
+            other => other,
+        }
+    };
+    let found = solve::solve(mode, &start, &mut sides)?.map_err(solve_failure)?;
+    let answers = found
+        .x
+        .iter()
+        .zip(&guesses)
+        .map(|(&x, g)| finite_q(Quantity::new(x, g.q.dim)).map(|q| Val { q, t: g.t }))
+        .collect::<Result<Vec<Val>, _>>()?;
+    match answers.as_slice() {
+        [one] => Ok(Data::One(*one)),
+        _ => {
+            charge_elements(cx, answers.len())?;
+            Grid::new(answers.len(), 1, answers).map(Data::Grid)
+        }
+    }
+}
+
+/// Both sides of each of `equations` at the point `fr` binds, as plain SI numbers. The sides of an
+/// equation must agree in dimension.
+fn equation_sides(cx: &Cx<'_>, fr: &Frame<'_>, equations: &[(&Expr, Option<&Expr>)], depth: usize) -> Result<Vec<(f64, f64)>, CalcError> {
+    equations
+        .iter()
+        .map(|(lhs, rhs)| {
+            let left = equation_side(cx, fr, lhs, depth)?;
+            let Some(rhs) = rhs else { return Ok((left.q.value, 0.0)) };
+            let right = equation_side(cx, fr, rhs, depth)?;
+            left.q.sub(right.q).map_err(unit)?;
+            Ok((left.q.value, right.q.value))
+        })
+        .collect()
+}
+
+/// One side of an equation: a single number.
+fn equation_side(cx: &Cx<'_>, fr: &Frame<'_>, side: &Expr, depth: usize) -> Result<Val, CalcError> {
+    match eval(cx, fr, side, depth + 1)? {
+        Data::One(v) => Ok(v),
+        d @ (Data::Text(_) | Data::TextGrid(_)) => Err(text_use(d.text().unwrap_or_default(), "in an equation")),
+        Data::Grid(_) => Err(CalcError::Syntax("the sides of an equation are single numbers — a vector can't be solved for".to_string())),
+    }
+}
+
+/// A solve block called as a function with a vector among its arguments: solved once for each
+/// element, as a built-in function is applied element by element (a single value broadcast over a
+/// grid, shapes that must match). An element that has no solution fails on its own: strict, the
+/// error names the element; leniently (a branch of a piecewise worked out over whole arrays), the
+/// element is kept as failed and the others are solved.
+// Not inlined, so the recursive `eval` frame stays small (its depth is bounded by `MAX_EVAL_DEPTH`).
+#[inline(never)]
+fn solve_each(
+    cx: &Cx<'_>,
+    fr: &Frame<'_>,
+    params: &[String],
+    values: &[Data],
+    body: &Expr,
+    unknowns: usize,
+    depth: usize,
+) -> Result<Data, CalcError> {
+    if unknowns != 1 {
+        return Err(CalcError::Syntax("a Find with several unknowns takes single values — it can't be called with a vector".to_string()));
+    }
+    let mut shape: Option<(usize, usize)> = None;
+    for s in values.iter().filter_map(Data::shape) {
+        match shape {
+            Some(left) if left != s => return Err(CalcError::Shape { left, right: s }),
+            _ => shape = Some(s),
+        }
+    }
+    let (rows, cols) = shape.unwrap_or((1, 1));
+    let count = rows.saturating_mul(cols);
+    charge_elements(cx, count)?;
+    let o = cx.env.origin;
+    let mut inputs: Vec<array::Failures<'_>> = values
+        .iter()
+        .map(|v| match v {
+            Data::Grid(g) => array::Failures::of(Some(g)),
+            Data::TextGrid(g) => array::Failures::of(Some(g)),
+            Data::One(_) | Data::Text(_) => array::Failures::of::<Val>(None),
+        })
+        .collect();
+    let mut items = Vec::with_capacity(count);
+    let mut failed = Vec::new();
+    for k in 0..count {
+        // Every input's failures are read at every element, so none falls behind.
+        let broken = inputs.iter_mut().filter_map(|f| f.at(k)).next().cloned();
+        let solved = match broken {
+            Some(e) => Err(e),
+            None => values.iter().map(|v| element_of(cx, v, k)).collect::<Result<Vec<Data>, _>>().and_then(|bound| {
+                let inner = Frame { names: params, values: &bound, calls: fr.calls + 1, parent: None };
+                match eval(cx, &inner, body, depth + 1)? {
+                    Data::One(v) => Ok(v),
+                    _ => Err(CalcError::Syntax("a Find with several unknowns takes single values".to_string())),
+                }
+            }),
+        };
+        items.push(match solved {
+            Ok(v) => v,
+            Err(e) => {
+                array::keep_failure(&mut failed, k, e, cx.lenient(), |e| array::element_error(rows, cols, k, o, e))?;
+                array::placeholder()
+            }
+        });
+    }
+    Grid::with_failed(rows, cols, items, failed).map(Data::Grid)
+}
+
+/// Element `k` of `v` when it is a grid, else `v` itself (a single value broadcast): copied, at a
+/// cost by its size.
+fn element_of(cx: &Cx<'_>, v: &Data, k: usize) -> Result<Data, CalcError> {
+    let missing = || CalcError::Syntax("a vector has fewer elements than its shape says".to_string());
+    match v {
+        Data::Grid(g) => g.items.get(k).map(|x| Data::One(*x)).ok_or_else(missing),
+        Data::TextGrid(g) => {
+            let text = g.items.get(k).ok_or_else(missing)?;
+            cx.pass.charge(array::text_steps(text))?;
+            Ok(Data::Text(text.clone()))
+        }
+        Data::One(_) | Data::Text(_) => copy(cx, v),
     }
 }
 
@@ -1755,6 +1947,17 @@ fn call(cx: &Cx<'_>, fr: &Frame<'_>, name: &str, args: &[Expr], depth: usize) ->
         };
         return piecewise(cx, fr, &[(then, condition)], Some(otherwise), depth);
     }
+    // `root(f(x), x)` finds the `x` that makes the expression zero, from the document's guess for `x`.
+    if name == "root" {
+        let [expr, Expr::Name(unknown)] = args else {
+            return if args.len() == 2 {
+                Err(CalcError::Syntax("root's second argument is the unknown, like root(x^2 − 2, x)".to_string()))
+            } else {
+                Err(CalcError::Arity("root".to_string(), 2))
+            };
+        };
+        return solve_block(cx, fr, SolveKind::Find, std::slice::from_ref(unknown), &[(expr, None)], depth);
+    }
     // A solve that recalculation didn't resolve: no `Given` block above it.
     match name {
         "Find" => return Err(unresolved(SolveKind::Find)),
@@ -1863,6 +2066,11 @@ fn call_user(cx: &Cx<'_>, fr: &Frame<'_>, name: &str, params: &[String], body: &
         return Err(CalcError::TooComplex);
     }
     let values = eval_args(cx, fr, args, depth)?;
+    if let Expr::Solve { unknowns, .. } = body
+        && values.iter().any(|v| v.shape().is_some())
+    {
+        return solve_each(cx, fr, params, &values, body, unknowns.len(), depth);
+    }
     let inner = Frame { names: params, values: &values, calls: fr.calls + 1, parent: None };
     eval(cx, &inner, body, depth + 1)
 }

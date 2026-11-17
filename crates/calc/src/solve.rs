@@ -4,9 +4,6 @@
 //! It works on plain `f64` in SI base units and knows nothing about units, names or the parser; the
 //! evaluator converts at its boundary. The systems are small and dense (a handful of unknowns), so
 //! the damped normal equations are solved by Gaussian elimination.
-//
-// The evaluator calls into this module from Task 3 on; until then only the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use crate::CalcError;
 
