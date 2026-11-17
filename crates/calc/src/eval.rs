@@ -745,16 +745,24 @@ fn solve_block(
 }
 
 /// Both sides of each of `equations` at the point `fr` binds, as plain SI numbers. The sides of an
-/// equation must agree in dimension.
+/// equation must agree in dimension. A block's equations (each with a right side) are numbered in
+/// a unit error, from 1 ([`CalcError::Equation`]); `root`'s one expression isn't.
 fn equation_sides(cx: &Cx<'_>, fr: &Frame<'_>, equations: &[(&Expr, Option<&Expr>)], depth: usize) -> Result<Vec<(f64, f64)>, CalcError> {
     equations
         .iter()
-        .map(|(lhs, rhs)| {
-            let left = equation_side(cx, fr, lhs, depth)?;
-            let Some(rhs) = rhs else { return Ok((left.q.value, 0.0)) };
-            let right = equation_side(cx, fr, rhs, depth)?;
-            left.q.sub(right.q).map_err(unit)?;
-            Ok((left.q.value, right.q.value))
+        .enumerate()
+        .map(|(k, (lhs, rhs))| {
+            let sides = || {
+                let left = equation_side(cx, fr, lhs, depth)?;
+                let Some(rhs) = rhs else { return Ok((left.q.value, 0.0)) };
+                let right = equation_side(cx, fr, rhs, depth)?;
+                left.q.sub(right.q).map_err(unit)?;
+                Ok((left.q.value, right.q.value))
+            };
+            sides().map_err(|e| match e {
+                CalcError::Unit(_) if rhs.is_some() => CalcError::Equation { n: k + 1, error: Box::new(e) },
+                e => e,
+            })
         })
         .collect()
 }

@@ -139,6 +139,15 @@ pub enum CalcError {
         /// What went wrong with it.
         error: Box<CalcError>,
     },
+    /// An equation of a solve block whose sides don't agree in dimension: names the equation,
+    /// counted from 1 in document order.
+    #[error("equation {n}: {error}")]
+    Equation {
+        /// The equation, counted from 1.
+        n: usize,
+        /// What went wrong with it.
+        error: Box<CalcError>,
+    },
     /// A grid would hold more elements than allowed.
     #[error("more than 10,000 elements")]
     TooLarge,

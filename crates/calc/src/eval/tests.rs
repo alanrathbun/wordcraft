@@ -2661,8 +2661,19 @@ fn guess_must_be_one_number() {
 
 #[test]
 fn equation_unit_mismatch() {
-    let env = env_with(&["p := 1 psi"]);
-    assert!(matches!(find(&env, &["p"], &["p == 3 ft"]), Err(CalcError::Unit(UnitError::Mismatch { .. }))));
+    // The unit error names the equation, counted from 1.
+    let env = env_with(&["p := 1 psi", "z := 2 ft"]);
+    let e = find(&env, &["p"], &["p == 3 ft"]).expect_err("psi against ft");
+    assert!(matches!(&e, CalcError::Equation { n: 1, error } if matches!(**error, CalcError::Unit(UnitError::Mismatch { .. }))), "{e:?}");
+    assert!(e.to_string().starts_with("equation 1: "), "{e}");
+    let e = find(&env, &["p"], &["p == 2 psi", "p + 1 psi == z"]).expect_err("psi against ft");
+    assert!(matches!(&e, CalcError::Equation { n: 2, error } if matches!(**error, CalcError::Unit(UnitError::Mismatch { .. }))), "{e:?}");
+    // Inside a side too.
+    let e = find(&env, &["p"], &["p + z == 2 psi"]).expect_err("psi plus ft");
+    assert!(matches!(&e, CalcError::Equation { n: 1, .. }), "{e:?}");
+    // root has one expression, not equations: its unit error is as it is.
+    let mut env = env_with(&["p := 1 psi"]);
+    assert!(matches!(run(&mut env, "root(p − 3 ft, p) ="), Err(CalcError::Unit(UnitError::Mismatch { .. }))));
 }
 
 #[test]

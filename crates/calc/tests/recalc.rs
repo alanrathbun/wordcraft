@@ -2737,3 +2737,14 @@ fn a_find_inside_an_expression() {
     let d = solved_doc(&["x := 1", "x_s := 2·Find(x) ="]);
     assert_eq!(region(&d, 2).0.state, syntax(&format!("Find {WHOLE}")));
 }
+
+#[test]
+fn a_unit_error_names_its_equation() {
+    let d = solved_doc(&["p := 1 psi", "z := 2 ft", "Given", "p == 2 psi", "p == z", "p_s := Find(p) =", "p_s ="]);
+    match &region(&d, 6).0.state {
+        CalcState::Error(m) => assert!(m.starts_with("equation 2: "), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(region(&d, 7).0.state, err(CalcError::Upstream));
+    shows_nothing(&d, 5);
+}
