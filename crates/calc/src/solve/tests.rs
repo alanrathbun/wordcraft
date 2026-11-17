@@ -226,3 +226,20 @@ fn non_finite_where_the_jacobian_is_measured() {
         assert_eq!(out, Ok(Err(Failure::NonFinite)), "{mode:?}");
     }
 }
+
+#[test]
+fn minerr_mixed_magnitudes() {
+    let close = |got: &[f64], want: &[f64]| {
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= 1e-9 * w.abs(), "{got:?} vs {want:?}");
+        }
+    };
+    let s = solved(Mode::Minerr, &[1e-12, 1e3], |x: &[f64]| Ok(vec![(x[0], 2e-12), (x[1], 5e3)]));
+    close(&s.x, &[2e-12, 5e3]);
+
+    let s = solved(Mode::Minerr, &[1e-12, 1e3], |x: &[f64]| Ok(vec![(x[0] * x[1], 1e-8), (x[1], 5e3)]));
+    close(&s.x, &[2e-12, 5e3]);
+
+    let s = solved(Mode::Minerr, &[1e-12, 1e3], |x: &[f64]| Ok(vec![(x[0], 2e-12), (x[0], 4e-12), (x[1], 5e3), (x[1], 7e3)]));
+    close(&s.x, &[3e-12, 6e3]);
+}

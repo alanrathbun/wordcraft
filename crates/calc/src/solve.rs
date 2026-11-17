@@ -42,13 +42,15 @@ pub(crate) const MAX_SOLVE_STEPS: u32 = 200;
 pub(crate) const HOLDS: f64 = 1e-10;
 
 /// The damping before the first step, and the point past which no damping can help. Damping is
-/// relative: the added diagonal is this times the largest diagonal entry of `JᵀJ`, so the solve
-/// behaves the same whatever the magnitude of the quantities (Minerr's residuals are raw SI).
+/// relative: unknown `k` gets this times its own diagonal entry of `JᵀJ` added (Marquardt), so the
+/// solve behaves the same whatever the magnitudes of the quantities (Minerr's residuals are raw SI).
 const LAMBDA_START: f64 = 1e-3;
 const LAMBDA_STUCK: f64 = 1e16;
-/// A gradient this small relative to `‖J‖·‖r‖` is a stationary point.
+/// An unknown's gradient this small relative to its column of `J` times `‖r‖` is stationary.
 const GRADIENT_FLAT: f64 = 1e-15;
 /// A step this small, relative to the unknowns, has reached the limit of double precision.
+/// The smallest damping weight, relative to the largest diagonal entry of `JᵀJ`.
+const DIAG_FLOOR: f64 = 1e-30;
 const STEP_TINY: f64 = 1e-15;
 /// The relative size of the forward-difference step: the square root of the machine epsilon.
 const DIFF_STEP: f64 = 1.490_116_119_384_765_6e-8;
@@ -120,12 +122,19 @@ pub(crate) fn solve(
             return Ok(Err(Failure::NonFinite));
         };
         let grad = jt_times(&jac, &r, x.len());
-        let flat = GRADIENT_FLAT * norm(&jac) * norm(&r);
-        if cost == 0.0 || grad.iter().all(|g| g.abs() <= flat) {
+        let jtj = normal_matrix(&jac, x.len());
+        let diag: Vec<f64> = (0..x.len()).map(|k| jtj[k * x.len() + k]).collect();
+        // Flat when every unknown's gradient is negligible against its own column of J, so an
+        // unknown of a tiny magnitude isn't judged by the size of the others.
+        let r_norm = norm(&r);
+        let flat = |j: usize, g: f64| g.abs() <= GRADIENT_FLAT * diag[j].sqrt() * r_norm;
+        if cost == 0.0 || grad.iter().enumerate().all(|(j, &g)| flat(j, g)) {
             break;
         }
-        let jtj = normal_matrix(&jac, x.len());
-        let diag = (0..x.len()).map(|k| jtj[k * x.len() + k]).fold(0.0, f64::max);
+        // Marquardt damping: each unknown's own diagonal entry (floored), so unknowns of very
+        // different magnitudes are each damped in proportion to their own sensitivity.
+        let floor = DIAG_FLOOR * diag.iter().copied().fold(0.0, f64::max);
+        let diag: Vec<f64> = diag.into_iter().map(|d| d.max(floor)).collect();
         loop {
             if steps >= MAX_SOLVE_STEPS {
                 return Ok(Err(Failure::NotConverged { steps }));
@@ -134,7 +143,7 @@ pub(crate) fn solve(
                 break 'outer;
             }
             steps += 1;
-            let trial = damped_step(&jtj, &grad, lambda * diag).and_then(|d| {
+            let trial = damped_step(&jtj, &grad, lambda, &diag).and_then(|d| {
                 let moved: Vec<f64> = x.iter().zip(&d).zip(&unit).map(|((&xj, &dj), &uj)| xj + uj * dj).collect();
                 moved.iter().all(|v| v.is_finite()).then_some((d, moved))
             });
@@ -146,7 +155,7 @@ pub(crate) fn solve(
                 (lambda, nu) = (lambda * nu, nu * 2.0);
                 continue;
             };
-            let predicted = 0.5 * d.iter().zip(&grad).map(|(&dj, &gj)| dj * (lambda * diag * dj - gj)).sum::<f64>();
+            let predicted = 0.5 * d.iter().zip(&grad).zip(&diag).map(|((&dj, &gj), &dk)| dj * (lambda * dk * dj - gj)).sum::<f64>();
             let rho = cost_drop(&r, &scales.residuals(&new_sides)) / predicted;
             if rho.is_nan() || rho <= 0.0 {
                 (lambda, nu) = (lambda * nu, nu * 2.0);
@@ -236,12 +245,12 @@ fn normal_matrix(jac: &[f64], n: usize) -> Vec<f64> {
     out
 }
 
-/// Solves `(JᵀJ + damping·I)·d = −g`. `None` when the system is singular or the answer isn't finite.
-fn damped_step(jtj: &[f64], grad: &[f64], damping: f64) -> Option<Vec<f64>> {
+/// Solves `(JᵀJ + λ·diag(diag))·d = −g`. `None` when the system is singular or the answer isn't finite.
+fn damped_step(jtj: &[f64], grad: &[f64], lambda: f64, diag: &[f64]) -> Option<Vec<f64>> {
     let n = grad.len();
     let mut a = jtj.to_vec();
     for k in 0..n {
-        a[k * n + k] += damping;
+        a[k * n + k] += lambda * diag[k];
     }
     let mut b: Vec<f64> = grad.iter().map(|g| -g).collect();
     for col in 0..n {
