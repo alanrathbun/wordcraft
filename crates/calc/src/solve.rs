@@ -99,10 +99,23 @@ impl Scales {
 /// Unknown `j` is scaled by `|x0[j]|` (by 1 when that is 0) so a guess of zero works. Every trial
 /// step counts toward [`MAX_SOLVE_STEPS`]; with `n` unknowns `eq` is called at most
 /// `(MAX_SOLVE_STEPS + 1)·(n + 1)` times.
+#[cfg(test)]
 pub(crate) fn solve(
     mode: Mode,
     x0: &[f64],
     eq: &mut dyn FnMut(&[f64]) -> Result<Vec<(f64, f64)>, CalcError>,
+) -> Result<Result<Solution, Failure>, CalcError> {
+    solve_charged(mode, x0, eq, &mut |_| Ok(()))
+}
+
+/// [`solve`], telling `work` how many steps of arithmetic each Jacobian costs besides the calls of
+/// `eq`: `n · (n + m)` for `n` unknowns and `m` equations (the matrix products and the elimination
+/// are cubic in the unknowns). An `Err` from `work` stops the solve and is returned as is.
+pub(crate) fn solve_charged(
+    mode: Mode,
+    x0: &[f64],
+    eq: &mut dyn FnMut(&[f64]) -> Result<Vec<(f64, f64)>, CalcError>,
+    work: &mut dyn FnMut(u64) -> Result<(), CalcError>,
 ) -> Result<Result<Solution, Failure>, CalcError> {
     let Some(mut sides) = evaluate(eq, x0, None)? else {
         return Ok(Err(Failure::NonFinite));
@@ -115,6 +128,9 @@ pub(crate) fn solve(
     'outer: loop {
         let r = scales.residuals(&sides);
         let cost = half_square_sum(&r);
+        let count = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
+        let (n, m) = (count(x.len()), count(sides.len()));
+        work(n.saturating_mul(n.saturating_add(m)))?;
         let Some(jac) = jacobian(eq, &x, &unit, &sides, &scales)? else {
             return Ok(Err(Failure::NonFinite));
         };

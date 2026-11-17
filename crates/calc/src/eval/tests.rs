@@ -2858,3 +2858,64 @@ fn block_function_with_several_unknowns_takes_no_vector() {
     let m = syntax_msg(run(&mut env, "h([3; 5]) =").expect_err("a vector"));
     assert!(m.contains("several unknowns"), "{m}");
 }
+
+#[test]
+fn a_solve_has_at_most_fifty_unknowns() {
+    // Refused before the guesses are even looked up.
+    let names: Vec<String> = (0..51).map(|k| format!("u_{k}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let m = syntax_msg(find(&Env::new(), &refs, &["u_0 == 1"]).expect_err("too many"));
+    assert_eq!(m, "a solve can have at most 50 unknowns");
+    // Fifty are allowed (here the equation fixes only the first).
+    let defs: Vec<String> = names.iter().take(50).map(|n| format!("{n} := 1")).collect();
+    let env = env_with(&defs.iter().map(String::as_str).collect::<Vec<_>>());
+    let v = find(&env, &refs[..50], &["u_0 == 3"]).expect("solves");
+    assert!(sig3(values_of(v)[0], 3.0));
+}
+
+#[test]
+fn a_solves_linear_algebra_is_work() {
+    // Cheap equations, many unknowns: each step's matrix work is n · (n + m) = 40 · 41.
+    let names: Vec<String> = (0..40).map(|k| format!("u_{k}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let defs: Vec<String> = names.iter().map(|n| format!("{n} := 1")).collect();
+    let mut env = env_with(&defs.iter().map(String::as_str).collect::<Vec<_>>());
+    let stmt = Stmt::Define { name: "r".into(), index: None, params: vec![], body: solve_expr(SolveKind::Find, &refs, &["u_0 == 3"]), show: None };
+    assert_eq!(run_stmt_in(&mut env, &stmt, &Pass::new(1_000)), Err(CalcError::TooMuchWork));
+    let pass = Pass::new(u64::MAX);
+    run_stmt_in(&mut env, &stmt, &pass).expect("solves with room");
+    assert!(pass.spent() >= 40 * 41, "{}", pass.spent());
+}
+
+#[test]
+fn a_block_function_may_take_a_vector_whole() {
+    let mut env = env_with(&["x := 1"]);
+    env.define_fn("f", vec!["c".into()], solve_expr(SolveKind::Find, &["x"], &["x == sum(c)"]));
+    run(&mut env, "c := [1; 2; 3]").expect("defines");
+    // One solve with the vector whole, not a column of per-element solutions.
+    assert!(sig3(shown(&mut env, "f(c) =").value, 6.0));
+    env.define_fn("f_i", vec!["c".into()], solve_expr(SolveKind::Find, &["x"], &["x == c[1]"]));
+    assert!(sig3(shown(&mut env, "f_i(c) =").value, 2.0));
+}
+
+#[test]
+fn root_over_a_vector_is_per_element() {
+    let mut env = env_with(&["x := 1"]);
+    run(&mut env, "g2(a) := root(x^2 − a, x)").expect("defines");
+    let v = vector_in(&mut env, "g2([9; 16]) =");
+    assert!(sig3(v[0], 3.0) && sig3(v[1], 4.0), "{v:?}");
+    let m = err_in(&mut env, "g2([9; −1]) =");
+    assert!(m.starts_with("element 1: no solution found near the guesses"), "{m}");
+}
+
+#[test]
+fn an_unknown_that_is_a_parameter_starts_from_the_argument() {
+    // No global x: the argument is the guess, as in Mathcad, so the sign picks the root.
+    let mut env = Env::new();
+    run(&mut env, "q_r(x) := root(x^2 − 2, x)").expect("defines");
+    assert!(sig3(shown(&mut env, "q_r(1) =").value, 2f64.sqrt()));
+    assert!(sig3(shown(&mut env, "q_r(−1) =").value, -(2f64.sqrt())));
+    // A vector of guesses is solved per element.
+    let v = vector_in(&mut env, "q_r([1; −1]) =");
+    assert!(sig3(v[0], 2f64.sqrt()) && sig3(v[1], -(2f64.sqrt())), "{v:?}");
+}

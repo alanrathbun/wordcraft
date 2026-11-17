@@ -17,7 +17,7 @@ use crate::array::{self, Data, Grid, MAX_ELEMENTS};
 use crate::array_funcs::{self, nearly_equal};
 use crate::funcs::{self, unit};
 use crate::parse::is_keyword;
-use crate::solve::{self, Failure, Mode};
+use crate::solve::{Failure, Mode, solve_charged};
 use crate::{CalcError, Cmp, Expr, Logic, Op, Show, SolveKind, Stmt, Value};
 use craft_units::{Dim, Precision, Quantity, Scale, UnitError, UnitSystem, lookup, parse_unit};
 use std::borrow::Cow;
@@ -628,9 +628,27 @@ fn eval(cx: &Cx<'_>, fr: &Frame<'_>, e: &Expr, depth: usize) -> Result<Data, Cal
     }
 }
 
-/// The value of the unknown `name` the solve starts from: a document-wide definition, one number
-/// with or without a unit (an absolute temperature stays one).
-fn guess(cx: &Cx<'_>, name: &str) -> Result<Val, CalcError> {
+/// How many unknowns one solve may have: the solver's work per step grows with the cube of them.
+const MAX_UNKNOWNS: usize = 50;
+
+/// A vector where a solve needs single numbers: a side of an equation, or an unknown's starting
+/// value taken from a function's parameter. A block function called with a vector is solved once
+/// for each element when this is what stops it ([`call_user`]).
+fn vector_in_solve() -> CalcError {
+    CalcError::Syntax("a solve works on single numbers — a vector can't be an unknown or a side of an equation".to_string())
+}
+
+/// The value of the unknown `name` the solve starts from: the argument when the enclosing function
+/// has a parameter of that name (as in Mathcad), else a document-wide definition. One number, with
+/// or without a unit (an absolute temperature stays one).
+fn guess(cx: &Cx<'_>, fr: &Frame<'_>, name: &str) -> Result<Val, CalcError> {
+    if let Some(d) = fr.param(name) {
+        return match d {
+            Data::One(v) => Ok(*v),
+            Data::Grid(_) | Data::TextGrid(_) => Err(vector_in_solve()),
+            Data::Text(_) => Err(CalcError::Syntax(format!("{name}'s starting value must be one number"))),
+        };
+    }
     match cx.env.entries.get(name) {
         Some(Entry::Var(Data::One(v))) => Ok(*v),
         Some(Entry::Var(_)) => Err(CalcError::Syntax(format!("{name}'s starting value must be one number — define it like {name} := 1"))),
@@ -647,7 +665,9 @@ fn guess(cx: &Cx<'_>, name: &str) -> Result<Val, CalcError> {
 /// scope that binds the unknowns to a trial point over the caller's scope `fr`, so they may name a
 /// function's parameters. The answer has the dimension of each guess.
 ///
-/// Every trial point is a step of the pass's work, besides the nodes of the equations. A trial
+/// At most [`MAX_UNKNOWNS`] unknowns. Every trial point is a step of the pass's work, besides the
+/// nodes of the equations, and so is each step's linear algebra (`n · (n + m)` steps for `n`
+/// unknowns and `m` equations, [`solve_charged`]). A trial
 /// point where an equation is not a finite number (`√f` for negative `f`) is just a bad trial.
 // Not inlined, so the recursive `eval` frame stays small (its depth is bounded by `MAX_EVAL_DEPTH`).
 #[inline(never)]
@@ -659,7 +679,10 @@ fn solve_block(
     equations: &[(&Expr, Option<&Expr>)],
     depth: usize,
 ) -> Result<Data, CalcError> {
-    let guesses = unknowns.iter().map(|n| guess(cx, n)).collect::<Result<Vec<Val>, _>>()?;
+    if unknowns.len() > MAX_UNKNOWNS {
+        return Err(CalcError::Syntax(format!("a solve can have at most {MAX_UNKNOWNS} unknowns")));
+    }
+    let guesses = unknowns.iter().map(|n| guess(cx, fr, n)).collect::<Result<Vec<Val>, _>>()?;
     let start: Vec<f64> = guesses.iter().map(|g| g.q.value).collect();
     let mode = match kind {
         SolveKind::Find => Mode::Find,
@@ -674,7 +697,8 @@ fn solve_block(
             other => other,
         }
     };
-    let found = solve::solve(mode, &start, &mut sides)?.map_err(solve_failure)?;
+    let mut linear_algebra = |steps: u64| cx.pass.charge(steps);
+    let found = solve_charged(mode, &start, &mut sides, &mut linear_algebra)?.map_err(solve_failure)?;
     let answers = found
         .x
         .iter()
@@ -710,7 +734,7 @@ fn equation_side(cx: &Cx<'_>, fr: &Frame<'_>, side: &Expr, depth: usize) -> Resu
     match eval(cx, fr, side, depth + 1)? {
         Data::One(v) => Ok(v),
         d @ (Data::Text(_) | Data::TextGrid(_)) => Err(text_use(d.text().unwrap_or_default(), "in an equation")),
-        Data::Grid(_) => Err(CalcError::Syntax("the sides of an equation are single numbers — a vector can't be solved for".to_string())),
+        Data::Grid(_) => Err(vector_in_solve()),
     }
 }
 
@@ -776,6 +800,16 @@ fn solve_each(
         });
     }
     Grid::with_failed(rows, cols, items, failed).map(Data::Grid)
+}
+
+/// How many unknowns `body` solves for when it is a solve (a `Given` block's `Find`/`Minerr`, or a
+/// `root`); `None` for any other body.
+fn solve_unknowns(body: &Expr) -> Option<usize> {
+    match body {
+        Expr::Solve { unknowns, .. } => Some(unknowns.len()),
+        Expr::Call(name, _) if name == "root" => Some(1),
+        _ => None,
+    }
 }
 
 /// Element `k` of `v` when it is a grid, else `v` itself (a single value broadcast): copied, at a
@@ -2066,13 +2100,19 @@ fn call_user(cx: &Cx<'_>, fr: &Frame<'_>, name: &str, params: &[String], body: &
         return Err(CalcError::TooComplex);
     }
     let values = eval_args(cx, fr, args, depth)?;
-    if let Expr::Solve { unknowns, .. } = body
-        && values.iter().any(|v| v.shape().is_some())
-    {
-        return solve_each(cx, fr, params, &values, body, unknowns.len(), depth);
-    }
     let inner = Frame { names: params, values: &values, calls: fr.calls + 1, parent: None };
-    eval(cx, &inner, body, depth + 1)
+    let whole = eval(cx, &inner, body, depth + 1);
+    // A solve called with a vector is first tried with the arguments whole (an equation may take a
+    // vector as a vector: `sum(c)`, `c[1]`); only when a vector stands where a single number must
+    // (`x^2 == a`) is it solved once for each element.
+    if let Err(e) = &whole
+        && *e == vector_in_solve()
+        && values.iter().any(|v| v.shape().is_some())
+        && let Some(unknowns) = solve_unknowns(body)
+    {
+        return solve_each(cx, fr, params, &values, body, unknowns, depth);
+    }
+    whole
 }
 
 #[cfg(test)]
