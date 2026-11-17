@@ -1,6 +1,6 @@
 use super::{Cx, Env, Frame, Pass, Val, check_display, check_name, compare_texts, eval_expr, eval_lenient, run_stmt, run_stmt_in};
 use crate::array::{Data, Grid, element_name};
-use crate::{CalcError, Expr, Op, Value, parse};
+use crate::{CalcError, Expr, Op, SolveKind, Stmt, Value, parse};
 use craft_units::{Dim, Precision, Quantity, UnitError, UnitSystem, format};
 
 fn run(env: &mut Env, src: &str) -> Result<Option<Quantity>, CalcError> {
@@ -2467,4 +2467,115 @@ fn newly_reserved_names() {
     for name in ["ubar", "cbar", "nbar", "Mbar", "µbar"] {
         assert_eq!(check_name(name), Ok(()), "{name}");
     }
+}
+
+#[test]
+fn reserved_solver_names() {
+    for name in ["Given", "Find", "Minerr", "root"] {
+        assert_eq!(check_name(name), Err(CalcError::ReservedName(name.into())), "{name}");
+        assert_eq!(err(&format!("{name} := 1")), CalcError::ReservedName(name.into()), "{name}");
+        assert_eq!(err(&format!("{name}(x) := x")), CalcError::ReservedName(name.into()), "{name}");
+        assert_eq!(err(&format!("[{name}; q] := [1; 2]")), CalcError::ReservedName(name.into()), "{name}");
+    }
+    // A parameter is a name too.
+    assert_eq!(err("f(Given) := 1"), CalcError::ReservedName("Given".into()));
+    // `Given` and `root` can't be called; `Find` and `Minerr` say what they need.
+    assert!(syntax_msg(err("Given(1) =")).contains("isn't a function"));
+    assert!(syntax_msg(err("root(1) =")).contains("isn't a function"));
+    // Names that merely contain one are free.
+    for ok in ["Given_1", "Finder", "roots", "find", "given"] {
+        assert_eq!(check_name(ok), Ok(()), "{ok}");
+    }
+}
+
+#[test]
+fn define_many_runs() {
+    let mut env = Env::new();
+    assert_eq!(run(&mut env, "[r_1; r_2] := [1; 2 in]").ok(), Some(None));
+    close(shown(&mut env, "r_1 ="), 1.0, Dim::ONE);
+    close(shown(&mut env, "r_2 ="), 0.0254 * 2.0, Dim::LENGTH);
+    // Shown, it is the whole column; a unit applies to every element.
+    let (shape, items) = grid(&mut env, "[u_1; u_2; u_3] := [1 m; 2 m; 3 m] =");
+    assert_eq!(shape, (3, 1));
+    close_all(&items, &[1.0, 2.0, 3.0], Dim::LENGTH);
+    close(shown(&mut env, "u_3 ="), 3.0, Dim::LENGTH);
+    let (_, items) = grid(&mut env, "[w_1; w_2] := [1 m; 2 m] = ? mm");
+    close_all(&items, &[1.0, 2.0], Dim::LENGTH);
+    let e = run_value(&mut env, "[w_3; w_4] := [1 m; 2 m] = ? kg").expect_err("a mass unit for lengths");
+    assert!(matches!(e, CalcError::Element { ref error, .. } if matches!(**error, CalcError::Unit(UnitError::Mismatch { .. }))), "{e:?}");
+    assert!(!env.names().contains(&"w_3".to_string()));
+    // Texts are defined too.
+    assert_eq!(run(&mut env, "[t_1; t_2] := [\"OK\"; \"NG\"]").ok(), Some(None));
+    assert!(matches!(run_value(&mut env, "t_2 ="), Ok(Some(Value::Text(t))) if t == "NG"));
+    // A name defined this way is an ordinary one.
+    assert_eq!(run(&mut env, "d := r_1 + 1").ok(), Some(None));
+    assert!(env.names().contains(&"r_2".to_string()));
+}
+
+#[test]
+fn define_many_checks_the_length_and_every_name() {
+    let mut env = Env::new();
+    let before = env.names();
+    let e = run(&mut env, "[r_1; r_2] := [1; 2; 3]").expect_err("3 values for 2 names");
+    assert_eq!(syntax_msg(e), "[r_1; r_2] takes a column of 2 values, but the right side has 3");
+    let e = run(&mut env, "[r_1; r_2; r_3] := [1; 2]").expect_err("2 values for 3 names");
+    assert_eq!(syntax_msg(e), "[r_1; r_2; r_3] takes a column of 3 values, but the right side has 2");
+    let e = run(&mut env, "[r_1; r_2] := 5").expect_err("one value");
+    assert_eq!(syntax_msg(e), "[r_1; r_2] takes a column of 2 values, but the right side is one value");
+    let e = run(&mut env, "[r_1; r_2] := transpose([1; 2])").expect_err("a row");
+    assert_eq!(syntax_msg(e), "[r_1; r_2] takes a column of 2 values, but the right side is 1 row × 2 columns");
+    let e = run(&mut env, "[r_1; r_2] := \"OK\"").expect_err("a text");
+    assert_eq!(syntax_msg(e), "[r_1; r_2] takes a column of 2 values, but the right side is one value");
+    // Each name obeys `check_name`, and a refused one leaves nothing behind.
+    for (src, name) in [("[r_1; m] := [1; 2]", "m"), ("[sin; r_1] := [1; 2]", "sin"), ("[r_1; Find] := [1; 2]", "Find"), ("[π; r_1] := [1; 2]", "π")]
+    {
+        assert_eq!(run(&mut env, src).expect_err(src), CalcError::ReservedName(name.into()), "{src}");
+    }
+    assert_eq!(
+        run(&mut env, "[r_1; r__2] := [1; 2]").expect_err("empty subscript").to_string(),
+        "r__2 has an empty subscript — write a name like a_b"
+    );
+    // The body's own error comes first, and nothing is defined on any failure.
+    assert!(matches!(run(&mut env, "[r_1; r_2] := [1; zz]"), Err(CalcError::Undefined(_))));
+    assert_eq!(env.names(), before);
+}
+
+#[test]
+fn unresolved_find_errors() {
+    let mut env = Env::new();
+    for (src, word) in [
+        ("x_s := Find(x)", "Find"),
+        ("x_s := Minerr(x, y)", "Minerr"),
+        ("Find(x) =", "Find"),
+        ("2 Minerr(x) =", "Minerr"),
+        ("[a_1; a_2] := Find(x, y)", "Find"),
+    ] {
+        let e = run(&mut env, src).expect_err(src);
+        assert_eq!(syntax_msg(e), format!("{word} must end a Given block"), "{src}");
+    }
+    assert!(env.names().is_empty());
+    // Whatever its arguments are, even ones that don't exist.
+    assert_eq!(syntax_msg(err("Find(nothing_here) =")), "Find must end a Given block");
+    assert_eq!(syntax_msg(err("Find() =")), "Find must end a Given block");
+}
+
+#[test]
+fn a_resolved_solve_expression_is_unresolved_until_recalc_builds_it() {
+    let solve = |kind| Expr::Solve { kind, unknowns: vec!["x".into()], equations: vec![(Expr::Name("x".into()), Expr::Num(1.0))] };
+    let mut env = Env::new();
+    for (kind, word) in [(SolveKind::Find, "Find"), (SolveKind::Minerr, "Minerr")] {
+        let stmt = Stmt::Define { name: "x_s".into(), index: None, params: vec![], body: solve(kind), show: None };
+        assert_eq!(syntax_msg(run_stmt(&mut env, &stmt).expect_err("not solved here")), format!("{word} must end a Given block"));
+        assert_eq!(syntax_msg(eval_expr(&env, &solve(kind)).expect_err("not solved here")), format!("{word} must end a Given block"));
+    }
+}
+
+#[test]
+fn given_and_constraint_run_quietly() {
+    let mut env = Env::new();
+    // The sides of an equation are not even evaluated: they may name the unknown.
+    for src in ["Given", "x_1 == 2", "p == z + 1 psi", "undefined_name == 1"] {
+        assert_eq!(run_stmt_in(&mut env, &parse(src).expect(src), &Pass::new(u64::MAX)).expect(src).map(|d| d.value()), None, "{src}");
+    }
+    assert!(env.names().is_empty());
 }

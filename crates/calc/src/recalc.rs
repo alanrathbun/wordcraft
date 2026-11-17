@@ -843,7 +843,11 @@ impl Index {
         for (stmt, r) in index.parsed.iter_mut().zip(regions) {
             if let (Ok(stmt), Some(unit)) = (stmt, r.unit.as_deref().filter(|u| !u.trim().is_empty())) {
                 match stmt {
-                    Stmt::Eval { show, .. } | Stmt::Define { show: Some(show), .. } if show.unit.is_none() => show.unit = Some(unit.to_string()),
+                    Stmt::Eval { show, .. } | Stmt::Define { show: Some(show), .. } | Stmt::DefineMany { show: Some(show), .. }
+                        if show.unit.is_none() =>
+                    {
+                        show.unit = Some(unit.to_string());
+                    }
                     _ => {}
                 }
             }
@@ -1118,8 +1122,8 @@ fn precision(own: Option<u8>, settings: &CalcSettings) -> Precision {
 /// The unit a statement asks its value to be shown in.
 fn show_unit(stmt: &Stmt) -> Option<String> {
     match stmt {
-        Stmt::Eval { show, .. } | Stmt::Define { show: Some(show), .. } => show.unit.clone(),
-        Stmt::Define { show: None, .. } => None,
+        Stmt::Eval { show, .. } | Stmt::Define { show: Some(show), .. } | Stmt::DefineMany { show: Some(show), .. } => show.unit.clone(),
+        Stmt::Define { show: None, .. } | Stmt::DefineMany { show: None, .. } | Stmt::Given | Stmt::Constraint { .. } => None,
     }
 }
 

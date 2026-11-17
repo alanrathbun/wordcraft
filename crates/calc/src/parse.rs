@@ -5,7 +5,10 @@
 //! ```text
 //! statement := head ":=" body [ show ]                          define (and optionally show)
 //!            | expr show                                       evaluate and show
+//!            | "Given"                                         opens a block of equations
+//!            | expr "==" expr                                  an equation of that block
 //! head      := name | name "(" params ")" | name"[" name "]"   variable, function, indexed
+//!            | "[" name { ";" name } "]"                       two or more names, one column
 //! body      := range | cases | expr
 //! range     := expr [ "," expr ] ".." expr                    first, second..last; `..` loosest
 //! cases     := case { "," case } [ "," expr "otherwise" ]      the first case that holds wins
@@ -103,11 +106,22 @@ pub fn parse(src: &str) -> Result<Stmt, CalcError> {
     if src.len() > MAX_SOURCE_BYTES {
         return Err(CalcError::TooComplex);
     }
+    // A block opens at a region that is `Given` and nothing else.
+    if src.trim() == "Given" {
+        return Ok(Stmt::Given);
+    }
     let toks = lex(src)?;
     match toks.iter().position(|t| t.kind == Kind::Define) {
         Some(at) => {
-            let (name, index, params) = define_head(src, toks.get(..at).unwrap_or_default())?;
+            let head = toks.get(..at).unwrap_or_default();
             let mut p = Parser::new(toks.get(at + 1..).unwrap_or_default());
+            if matches!(head.first(), Some(Tok { kind: Kind::LBracket, .. })) {
+                let names = many_head(src, head)?;
+                let body = p.body()?.expr;
+                let show = p.finish(src)?;
+                return Ok(Stmt::DefineMany { names, body, show });
+            }
+            let (name, index, params) = define_head(src, head)?;
             let body = p.body()?.expr;
             let show = p.finish(src)?;
             Ok(Stmt::Define { name, index, params, body, show })
@@ -117,10 +131,27 @@ pub fn parse(src: &str) -> Result<Stmt, CalcError> {
             let expr = p.root()?.expr;
             match p.finish(src)? {
                 Some(show) => Ok(Stmt::Eval { expr, show }),
-                None => Err(syntax("end with `=` to show the result, or use `:=` to define a name")),
+                None => constraint(expr),
             }
         }
     }
+}
+
+/// A root expression with no `=` after it: an equation of a solve block when it is one comparison
+/// by `==`, else the error for a statement that shows nothing and defines nothing.
+fn constraint(expr: Expr) -> Result<Stmt, CalcError> {
+    match expr {
+        Expr::Compare { first, mut rest } if matches!(rest.as_slice(), [(Cmp::Eq, _)]) => match rest.pop() {
+            Some((_, rhs)) => Ok(Stmt::Constraint { lhs: *first, rhs }),
+            None => Err(no_result()),
+        },
+        Expr::Compare { rest, .. } if rest.iter().filter(|(cmp, _)| *cmp == Cmp::Eq).count() > 1 => Err(syntax("an equation has one ==")),
+        _ => Err(no_result()),
+    }
+}
+
+fn no_result() -> CalcError {
+    syntax("end with `=` to show the result, or use `:=` to define a name")
 }
 
 fn syntax(msg: impl Into<String>) -> CalcError {
@@ -529,6 +560,33 @@ fn lex_number(src: &str, start: usize, chars: &mut Chars<'_>) -> usize {
 /// The tokens before `:=` must be `name`, `name(param, ...)` or `name[i]`: the name, the range
 /// variable of an indexed definition, and the parameters. A keyword in any of those places is a
 /// [`CalcError::Keyword`]. `src` is the text the tokens came from.
+/// The names of the head of a multiple definition, `[a; b; …]`: two or more names, each once,
+/// separated by `;` and closed by `]`, with nothing after it.
+fn many_head(src: &str, head: &[Tok]) -> Result<Vec<String>, CalcError> {
+    let bad = || syntax("a definition of several names is written like [a; b] := Find(a, b)");
+    let mut names: Vec<String> = Vec::new();
+    let mut it = head.iter().skip(1);
+    loop {
+        match it.next() {
+            Some(Tok { kind: Kind::Name(n), .. }) => {
+                if names.contains(n) {
+                    return Err(syntax(format!("`{n}` is repeated")));
+                }
+                names.push(n.clone());
+            }
+            Some(Tok { kind: Kind::And | Kind::Or | Kind::Not | Kind::If | Kind::Otherwise, start, end }) => {
+                return Err(src.get(*start..*end).filter(|w| is_keyword(w)).map_or_else(bad, |w| CalcError::Keyword(w.to_string())));
+            }
+            _ => return Err(bad()),
+        }
+        match it.next() {
+            Some(Tok { kind: Kind::Semi, .. }) => {}
+            Some(Tok { kind: Kind::RBracket, .. }) if it.next().is_none() && names.len() >= 2 => return Ok(names),
+            _ => return Err(bad()),
+        }
+    }
+}
+
 fn define_head(src: &str, head: &[Tok]) -> Result<(String, Option<String>, Vec<String>), CalcError> {
     let bad = || syntax("`:=` must follow a name, or a function like f(x, y)");
     // A keyword written as a word (`or`), where a name belongs.

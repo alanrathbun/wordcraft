@@ -419,3 +419,62 @@ fn a_sum_of_terms_keeps_its_parentheses() {
         assert!(!matches!(e.as_slice(), [MNode::Delim { .. }]), "{body}: {e:?}");
     }
 }
+
+#[test]
+fn given_displays_as_upright_text() {
+    let d = display_of("Given", None);
+    assert_eq!(d.linear, "Given");
+    assert!(runs(&d.math).iter().any(|r| r.text == "Given" && r.sty == Some(MSty::Plain)), "{:?}", d.math);
+    // It shows no result, and there is none to read back.
+    assert_eq!(shown_result(&d.linear), None);
+    assert!(!shows_value(&Stmt::Given));
+}
+
+#[test]
+fn a_lone_equation_displays_with_the_bold_equals() {
+    let d = display_of("a·x == b + 1", None);
+    assert_eq!(d.linear, "a·x==b+1");
+    assert!(runs(&d.math).iter().any(|r| r.text == "=" && r.sty == Some(MSty::Bold)), "{:?}", d.math);
+    // Nothing after it is a result, even when one is offered.
+    let one = Shown::One(f("1", ""));
+    assert_eq!(display_of("a == b", Some(&one)).linear, "a==b");
+    assert_eq!(shown_result("a==b"), None);
+    assert!(!shows_value(&parse("a == b").expect("an equation")));
+    // Units and functions in its sides display as they do anywhere else.
+    assert_eq!(display_of("p == 5 psi", None).linear, "p==5 \"psi\"");
+    assert_eq!(display_of("p == sqrt(z)", None).linear, "p==√z");
+}
+
+#[test]
+fn a_multiple_definition_displays_a_column_of_names() {
+    let d = display_of("[r_1; r_2] := v", None);
+    assert_eq!(d.linear, "[■(r_1@r_2)]≔v");
+    let Some(MNode::Delim { beg: Some('['), end: Some(']'), elems, .. }) = d.math.first() else { panic!("{:?}", d.math) };
+    let Some(MNode::Matrix { rows, .. }) = elems.first().and_then(|e| e.first()) else { panic!("{elems:?}") };
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.len() == 1), "{rows:?}");
+    assert_eq!(shown_result(&d.linear), None);
+    assert!(!shows_value(&parse("[a; b] := v").expect("defines two names")));
+    // Long names stay upright and whole (`xmax` has no function name found inside).
+    assert_eq!(display_of("[x_max; σ_allow] := v", None).linear, "[■(x_max@σ_allow)]≔v");
+}
+
+#[test]
+fn a_shown_multiple_definition_reads_back() {
+    let shown = grid(2, 1, vec![f("1", "m"), f("2", "m")], None, 2);
+    let d = display_of("[r_1; r_2] := Find(x, y) =", Some(&shown));
+    assert_eq!(d.linear, "[■(r_1@r_2)]≔Find(x,y)=[■(1 \"m\"@2 \"m\")]");
+    assert!(parse("[a; b] := v =").is_ok_and(|s| shows_value(&s)));
+    assert_eq!(shown_result(&d.linear), Some(shown));
+    // `Find` is upright, like any function name.
+    assert!(runs(&d.math).iter().any(|r| r.text == "Find" && r.sty == Some(MSty::Plain)), "{:?}", d.math);
+}
+
+#[test]
+fn a_resolved_solve_displays_as_its_call() {
+    let solve =
+        Expr::Solve { kind: SolveKind::Minerr, unknowns: vec!["x".into(), "y_2".into()], equations: vec![(Expr::Name("x".into()), Expr::Num(1.0))] };
+    let stmt = Stmt::Define { name: "r".into(), index: None, params: vec![], body: solve, show: None };
+    let d = rendered(&Ok(stmt), "", None, &CalcState::Fresh);
+    assert_eq!(d.linear, "r≔Minerr(x,y_2)");
+}

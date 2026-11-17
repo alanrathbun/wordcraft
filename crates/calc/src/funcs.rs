@@ -35,6 +35,16 @@ const ARRAY_BUILTINS: &[&str] = &[
     "stack",
 ];
 
+/// The names of the solver's words: `Given` opens a block of equations, `Find` and `Minerr` end it,
+/// and `root` is held back for a function of one unknown. They are reserved like built-in
+/// functions, but aren't built-ins: the evaluator never calls them.
+const SOLVER_NAMES: &[&str] = &["Given", "Find", "Minerr", "root"];
+
+/// Whether `name` is one of the solver's words ([`SOLVER_NAMES`]).
+pub(crate) fn is_solver_name(name: &str) -> bool {
+    SOLVER_NAMES.contains(&name)
+}
+
 /// Whether `name` is a built-in function, scalar or array.
 pub(crate) fn is_builtin(name: &str) -> bool {
     BUILTINS.contains(&name) || ARRAY_BUILTINS.contains(&name)

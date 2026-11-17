@@ -29,6 +29,44 @@ pub enum Stmt {
         /// How to show it.
         show: Show,
     },
+    /// A region whose whole source is `Given`: it opens a block of equations.
+    Given,
+    /// `lhs == rhs` alone: an equation of a solve block.
+    Constraint {
+        /// The left side.
+        lhs: Expr,
+        /// The right side.
+        rhs: Expr,
+    },
+    /// `[a; b; …] := body`, optionally followed by `=` to show the value: defines every name from
+    /// the element of a column vector that stands at its place.
+    DefineMany {
+        /// The defined names, at least two, each once.
+        names: Vec<String>,
+        /// The defining expression: a column of as many elements as there are names.
+        body: Expr,
+        /// Present when the statement ends with `=` (define and show).
+        show: Option<Show>,
+    },
+}
+
+/// What a solve block finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum SolveKind {
+    /// `Find(…)`: values for the unknowns that satisfy every equation.
+    Find,
+    /// `Minerr(…)`: values that come as near as possible to satisfying them.
+    Minerr,
+}
+
+impl SolveKind {
+    /// The function name it is written as.
+    pub fn name(self) -> &'static str {
+        match self {
+            SolveKind::Find => "Find",
+            SolveKind::Minerr => "Minerr",
+        }
+    }
 }
 
 /// How a result is shown.
@@ -118,6 +156,16 @@ pub enum Expr {
         /// The term added up for each index value.
         body: Box<Expr>,
     },
+    /// A resolved solve block: built by recalculation from a `Find(…)` or `Minerr(…)` and the
+    /// equations above it, never by the parser.
+    Solve {
+        /// Whether it finds or minimizes the error.
+        kind: SolveKind,
+        /// The unknowns, in the order they are named.
+        unknowns: Vec<String>,
+        /// The equations of the block, each as `(left side, right side)`, in document order.
+        equations: Vec<(Expr, Expr)>,
+    },
 }
 
 /// A comparison.
@@ -181,18 +229,36 @@ pub enum Op {
 pub fn defined_name(s: &Stmt) -> Option<&str> {
     match s {
         Stmt::Define { name, .. } => Some(name),
-        Stmt::Eval { .. } => None,
+        Stmt::Eval { .. } | Stmt::Given | Stmt::Constraint { .. } | Stmt::DefineMany { .. } => None,
+    }
+}
+
+/// Every name a statement defines: one for a [`Stmt::Define`], one per name for a
+/// [`Stmt::DefineMany`], none for anything else. Recalculation will read it once it resolves
+/// solve blocks; until then only tests do.
+#[cfg_attr(not(test), expect(dead_code, reason = "read by recalculation once it resolves solve blocks"))]
+pub fn defined_names(s: &Stmt) -> Vec<&str> {
+    match s {
+        Stmt::Define { name, .. } => vec![name],
+        Stmt::DefineMany { names, .. } => names.iter().map(String::as_str).collect(),
+        Stmt::Eval { .. } | Stmt::Given | Stmt::Constraint { .. } => Vec::new(),
     }
 }
 
 /// The names a statement uses (variables, units, constants, called functions and indexed
 /// vectors), minus a function's own parameters and, inside a sum, its index (which is itself listed
 /// as used, once, where the sum starts), without duplicates, in order of first use. The
-/// range variable of an indexed definition (`i` in `t[i] := …`) is used, so it comes first.
+/// range variable of an indexed definition (`i` in `t[i] := …`) is used, so it comes first. The
+/// names of a resolved solve block are those its equations use, then its unknowns: an unknown
+/// counts as used, which ties the block to the definitions that guess it. A [`Stmt::Constraint`]
+/// uses the names of both its sides; [`Stmt::Given`] uses none.
 pub fn free_names(s: &Stmt) -> Vec<String> {
-    let (body, params, index): (&Expr, &[String], Option<&String>) = match s {
-        Stmt::Define { params, body, index, .. } => (body, params, index.as_ref()),
-        Stmt::Eval { expr, .. } => (expr, &[], None),
+    let (roots, params, index): (Vec<&Expr>, &[String], Option<&String>) = match s {
+        Stmt::Define { params, body, index, .. } => (vec![body], params, index.as_ref()),
+        Stmt::Eval { expr, .. } => (vec![expr], &[], None),
+        Stmt::DefineMany { body, .. } => (vec![body], &[], None),
+        Stmt::Constraint { lhs, rhs } => (vec![lhs, rhs], &[], None),
+        Stmt::Given => (Vec::new(), &[], None),
     };
     let mut out: Vec<String> = Vec::new();
     // Names already in `out` (or parameters): one lookup each, so a long body costs linear time.
@@ -206,10 +272,16 @@ pub fn free_names(s: &Stmt) -> Vec<String> {
     // own, not a use of anything else.
     let mut bound: Vec<&str> = Vec::new();
     // An explicit stack keeps this safe on trees built by hand, deeper than the parser allows.
-    let mut stack: Vec<Visit<'_>> = vec![Visit::Expr(body)];
+    let mut stack: Vec<Visit<'_>> = roots.into_iter().rev().map(Visit::Expr).collect();
     while let Some(visit) = stack.pop() {
         let e = match visit {
             Visit::Expr(e) => e,
+            Visit::Name(n) => {
+                if !bound.contains(&n) && seen.insert(n) {
+                    out.push(n.to_string());
+                }
+                continue;
+            }
             Visit::Bind(i) => {
                 bound.push(i);
                 continue;
@@ -277,6 +349,14 @@ pub fn free_names(s: &Stmt) -> Vec<String> {
                 stack.push(Visit::Expr(first));
                 continue;
             }
+            Expr::Solve { unknowns, equations, .. } => {
+                stack.extend(unknowns.iter().rev().map(|u| Visit::Name(u)));
+                for (lhs, rhs) in equations.iter().rev() {
+                    stack.push(Visit::Expr(rhs));
+                    stack.push(Visit::Expr(lhs));
+                }
+                continue;
+            }
         };
         if !bound.contains(&name.as_str()) && seen.insert(name) {
             out.push(name.clone());
@@ -289,6 +369,8 @@ pub fn free_names(s: &Stmt) -> Vec<String> {
 /// its index is bound.
 enum Visit<'a> {
     Expr(&'a Expr),
+    /// A name that is used, with no expression around it (an unknown of a solve block).
+    Name(&'a str),
     Bind(&'a str),
     Unbind,
 }
@@ -313,13 +395,15 @@ fn push_cases<'a, T: From<&'a Expr>>(stack: &mut Vec<T>, cases: &'a [(Expr, Expr
 /// `or`, `not`, `if` (a piecewise's cases, and the `if(c, a, b)` function) and `otherwise`. A document that also defines one of these words as a name (written
 /// before the word became a keyword) has changed meaning, which [`crate::recalc`] reports.
 pub(crate) fn keywords_used(s: &Stmt) -> Vec<&'static str> {
-    let body = match s {
-        Stmt::Define { body, .. } => body,
-        Stmt::Eval { expr, .. } => expr,
+    let roots: Vec<&Expr> = match s {
+        Stmt::Define { body, .. } | Stmt::DefineMany { body, .. } => vec![body],
+        Stmt::Eval { expr, .. } => vec![expr],
+        Stmt::Constraint { lhs, rhs } => vec![lhs, rhs],
+        Stmt::Given => Vec::new(),
     };
     let mut out: Vec<&'static str> = Vec::new();
     // An explicit stack keeps this safe on trees built by hand, deeper than the parser allows.
-    let mut stack: Vec<&Expr> = vec![body];
+    let mut stack: Vec<&Expr> = roots.into_iter().rev().collect();
     while let Some(e) = stack.pop() {
         let word = match e {
             Expr::Num(_) | Expr::Text(_) | Expr::Name(_) | Expr::Quantity(..) => None,
@@ -378,6 +462,10 @@ pub(crate) fn keywords_used(s: &Stmt) -> Vec<&'static str> {
                     stack.push(second);
                 }
                 stack.push(first);
+                None
+            }
+            Expr::Solve { equations, .. } => {
+                stack.extend(equations.iter().rev().flat_map(|(lhs, rhs)| [rhs, lhs]));
                 None
             }
         };

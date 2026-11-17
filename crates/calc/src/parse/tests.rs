@@ -459,6 +459,7 @@ fn quantity_variant_is_never_produced() {
             Expr::Sum { first, second, last, body, .. } => {
                 has_quantity(first) || second.as_deref().is_some_and(has_quantity) || has_quantity(last) || has_quantity(body)
             }
+            Expr::Solve { equations, .. } => equations.iter().any(|(lhs, rhs)| has_quantity(lhs) || has_quantity(rhs)),
         }
     }
     assert!(!has_quantity(&expr_of("5 kN·m + 2 ksi")));
@@ -862,4 +863,82 @@ fn a_keyword_cannot_be_a_sums_index() {
     assert_eq!(parse("∑(and = 1..3) 1 =").unwrap_err().to_string(), "and is a reserved word — choose another name");
     // Anything else that isn't a name is still a syntax error.
     syntax("∑(1 = 1..3) 1 =");
+}
+
+#[test]
+fn parse_given() {
+    assert_eq!(parse("Given"), Ok(Stmt::Given));
+    assert_eq!(parse(" Given "), Ok(Stmt::Given));
+    for src in ["given", "Given x", "GIVEN", "Given Given", "x Given"] {
+        syntax(src);
+    }
+    assert_eq!(free_names(&Stmt::Given), Vec::<String>::new());
+    assert_eq!(defined_name(&Stmt::Given), None);
+}
+
+#[test]
+fn parse_constraint() {
+    assert_eq!(parse("a·x == b + 1"), Ok(Stmt::Constraint { lhs: bin(Op::Mul, name("a"), name("x")), rhs: bin(Op::Add, name("b"), num(1.0)) }));
+    let stmt = parse("p == 5 psi").expect("an equation");
+    assert!(matches!(stmt, Stmt::Constraint { .. }));
+    assert_eq!(free_names(&stmt), ["p", "psi"]);
+    assert_eq!(defined_name(&stmt), None);
+    assert_eq!(syntax_msg("a == b == c"), "an equation has one ==");
+    assert_eq!(syntax_msg("a == b ≠ c == d"), "an equation has one ==");
+    // Every other root expression with no `=` keeps the old error, and one with `=` is still a result.
+    for src in ["a < b", "a == b < c", "a ≠ b", "a + b", "not a == b", "a == b and c"] {
+        assert_eq!(syntax_msg(src), "end with `=` to show the result, or use `:=` to define a name", "{src}");
+    }
+    assert!(matches!(parse("a == b ="), Ok(Stmt::Eval { .. })));
+}
+
+#[test]
+fn parse_define_many() {
+    let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(parse("[a; b] := v"), Ok(Stmt::DefineMany { names: names(&["a", "b"]), body: name("v"), show: None }));
+    assert_eq!(
+        parse("[a; b] := Find(x, y) ="),
+        Ok(Stmt::DefineMany { names: names(&["a", "b"]), body: call("Find", vec![name("x"), name("y")]), show: Some(show(None)) })
+    );
+    assert_eq!(
+        parse("[σ_1; σ_2; c] := v = ? psi"),
+        Ok(Stmt::DefineMany { names: names(&["σ_1", "σ_2", "c"]), body: name("v"), show: Some(show(Some("psi"))) })
+    );
+    let stmt = parse("[a; b] := v + w").expect("defines two names");
+    assert_eq!(defined_name(&stmt), None);
+    assert_eq!(crate::ast::defined_names(&stmt), ["a", "b"]);
+    assert_eq!(free_names(&stmt), ["v", "w"]);
+    for src in ["[a, b] := v", "[] := v", "[a; 2] := v", "[a] := v", "[a; b := v", "[a; b;] := v", "[a;; b] := v", "[a; b](c) := v", "[a; f(x)] := v"]
+    {
+        syntax(src);
+    }
+    assert_eq!(syntax_msg("[a; a] := v"), "`a` is repeated");
+    // A keyword where a name belongs is the keyword error, as in any other head.
+    assert_eq!(parse("[a; or] := v"), Err(CalcError::Keyword("or".into())));
+}
+
+#[test]
+fn a_solve_block_uses_its_equations_names_and_its_unknowns() {
+    let eq = |l: Expr, r: Expr| (l, r);
+    let solve = Expr::Solve {
+        kind: crate::SolveKind::Find,
+        unknowns: vec!["x".into(), "y".into(), "k".into()],
+        equations: vec![eq(bin(Op::Mul, name("a"), name("x")), name("b")), eq(name("y"), bin(Op::Add, name("x"), name("c")))],
+    };
+    let stmt = Stmt::Define { name: "r".into(), index: None, params: vec![], body: solve.clone(), show: None };
+    // The equations first, in order, then the unknowns the equations didn't use.
+    assert_eq!(free_names(&stmt), ["a", "x", "b", "y", "c", "k"]);
+    // Inside another expression it is the same.
+    let wrapped = Stmt::Eval { expr: bin(Op::Add, solve, name("z")), show: show(None) };
+    assert_eq!(free_names(&wrapped), ["a", "x", "b", "y", "c", "k", "z"]);
+    // An equation with a sum keeps the sum's index to itself.
+    let sum = Expr::Sum {
+        index: "i".into(),
+        first: Box::new(num(1.0)),
+        second: None,
+        last: Box::new(num(3.0)),
+        body: Box::new(index("v", vec![name("i")])),
+    };
+    let with_sum = Expr::Solve { kind: crate::SolveKind::Minerr, unknowns: vec!["x".into()], equations: vec![(sum, name("x"))] };
+    assert_eq!(free_names(&Stmt::Eval { expr: with_sum, show: show(None) }), ["i", "v", "x"]);
 }

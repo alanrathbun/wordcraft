@@ -17,7 +17,7 @@ use crate::array::{self, Data, Grid, MAX_ELEMENTS};
 use crate::array_funcs::{self, nearly_equal};
 use crate::funcs::{self, unit};
 use crate::parse::is_keyword;
-use crate::{CalcError, Cmp, Expr, Logic, Op, Show, Stmt, Value};
+use crate::{CalcError, Cmp, Expr, Logic, Op, Show, SolveKind, Stmt, Value};
 use craft_units::{Dim, Precision, Quantity, Scale, UnitError, UnitSystem, lookup, parse_unit};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -228,7 +228,7 @@ pub fn check_name(name: &str) -> Result<(), CalcError> {
     if name.contains('_') && name.split('_').any(str::is_empty) {
         return Err(CalcError::Syntax(format!("{name} has an empty subscript — write a name like a_b")));
     }
-    if lookup(name).is_some() || funcs::is_builtin(name) || is_constant(name) {
+    if lookup(name).is_some() || funcs::is_builtin(name) || funcs::is_solver_name(name) || is_constant(name) {
         return Err(CalcError::ReservedName(name.to_string()));
     }
     Ok(())
@@ -353,7 +353,47 @@ pub(crate) fn run_stmt_in(env: &mut Env, s: &Stmt, pass: &Pass) -> Result<Option
             env.entries.insert(name.to_string(), Entry::Var(v));
             Ok(shown)
         }
+        // The equations of a block are read by recalculation, which solves them where the block
+        // ends; run on their own they define nothing.
+        Stmt::Given | Stmt::Constraint { .. } => Ok(None),
+        Stmt::DefineMany { names, body, show } => {
+            names.iter().try_for_each(|n| check_name(n))?;
+            let v = eval_data(env, body, pass)?.strict(env.origin)?;
+            let parts = split_column(names, &v)?;
+            if let Some(show) = show {
+                check_show(env, show, &v)?;
+            }
+            // Every name or none: nothing is defined before the whole statement has succeeded.
+            for (name, part) in names.iter().zip(parts) {
+                env.entries.insert(name.clone(), Entry::Var(part));
+            }
+            Ok(show.as_ref().map(|_| v))
+        }
     }
+}
+
+/// The elements of the column `v`, one value each, for the names of a multiple definition;
+/// [`CalcError::Syntax`] naming what the right side is when it isn't a column of exactly that many.
+fn split_column(names: &[String], v: &Data) -> Result<Vec<Data>, CalcError> {
+    let list = format!("[{}]", names.join("; "));
+    let wrong = |is: String| CalcError::Syntax(format!("{list} takes a column of {} values, but the right side {is}", names.len()));
+    let (rows, cols) = v.shape().unwrap_or((1, 1));
+    match v {
+        Data::Grid(g) if cols == 1 && rows == names.len() => Ok(g.items.iter().map(|x| Data::One(*x)).collect()),
+        Data::TextGrid(g) if cols == 1 && rows == names.len() => Ok(g.items.iter().map(|t| Data::Text(t.clone())).collect()),
+        Data::Grid(_) | Data::TextGrid(_) if cols == 1 => Err(wrong(format!("has {rows}"))),
+        Data::Grid(_) | Data::TextGrid(_) => Err(wrong(format!("is {rows} {} × {cols} {}", plural(rows, "row"), plural(cols, "column")))),
+        Data::One(_) | Data::Text(_) => Err(wrong("is one value".to_string())),
+    }
+}
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 { word.to_string() } else { format!("{word}s") }
+}
+
+/// A `Find` or `Minerr` that no `Given` block above it solves.
+fn unresolved(kind: SolveKind) -> CalcError {
+    CalcError::Syntax(format!("{} must end a Given block", kind.name()))
 }
 
 /// A `= ? unit` must be a unit of the value's dimension (of every element's, for a grid).
@@ -556,6 +596,8 @@ fn eval(cx: &Cx<'_>, fr: &Frame<'_>, e: &Expr, depth: usize) -> Result<Data, Cal
         Expr::Sum { index, first, second, last, body } => sum(cx, fr, index, (first, second.as_deref(), last), body, depth),
         // A range is evaluated only as the whole right side of a variable's definition.
         Expr::Range { .. } => Err(range_only_defines_a_variable()),
+        // Recalculation solves a block before it is evaluated; one that gets here has no block.
+        Expr::Solve { kind, .. } => Err(unresolved(*kind)),
     }
 }
 
@@ -1266,6 +1308,7 @@ fn case_vars<'a>(env: &'a Env, fr: &'a Frame<'_>, cases: &[(&'a Expr, &'a Expr)]
                 stack.extend(second.as_deref());
                 stack.push(first);
             }
+            Expr::Solve { equations, .. } => stack.extend(equations.iter().rev().flat_map(|(lhs, rhs)| [rhs, lhs])),
         }
     }
     out
@@ -1712,6 +1755,12 @@ fn call(cx: &Cx<'_>, fr: &Frame<'_>, name: &str, args: &[Expr], depth: usize) ->
         };
         return piecewise(cx, fr, &[(then, condition)], Some(otherwise), depth);
     }
+    // A solve that recalculation didn't resolve: no `Given` block above it.
+    match name {
+        "Find" => return Err(unresolved(SolveKind::Find)),
+        "Minerr" => return Err(unresolved(SolveKind::Minerr)),
+        _ => {}
+    }
     // Resolve what is being called before evaluating the arguments, so a missing name is reported
     // as missing rather than after unrelated errors in its arguments.
     let user = if fr.param(name).is_some() { None } else { cx.env.entries.get(name) };
@@ -1725,7 +1774,11 @@ fn call(cx: &Cx<'_>, fr: &Frame<'_>, name: &str, args: &[Expr], depth: usize) ->
         return Err(not_callable(name));
     }
     if !funcs::is_builtin(name) {
-        return if is_constant(name) || lookup(name).is_some() { Err(not_callable(name)) } else { Err(CalcError::Undefined(name.to_string())) };
+        return if is_constant(name) || lookup(name).is_some() || funcs::is_solver_name(name) {
+            Err(not_callable(name))
+        } else {
+            Err(CalcError::Undefined(name.to_string()))
+        };
     }
     let exprs = args;
     let args = eval_args(cx, fr, exprs, depth)?;

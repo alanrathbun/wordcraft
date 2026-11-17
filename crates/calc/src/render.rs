@@ -23,7 +23,7 @@ use wordcraft_doc::math::{Arg, ColJc, FUNCTION_NAMES, MNode, MRun, MSty, Math, p
 use wordcraft_doc::math_linear::map_args;
 
 use crate::array::{MAX_ELEMENTS, MAX_TEXT_CHARS};
-use crate::{CalcError, Cmp, Expr, Logic, Op, Stmt, funcs, parse};
+use crate::{CalcError, Cmp, Expr, Logic, Op, SolveKind, Stmt, funcs, parse};
 
 /// Colour of the error marker.
 pub const ERROR_RED: Rgb = Rgb(0xC0, 0x00, 0x00);
@@ -101,7 +101,8 @@ pub(crate) struct Rendered {
 pub(crate) fn shows_value(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Eval { .. } => true,
-        Stmt::Define { show, .. } => show.is_some(),
+        Stmt::Define { show, .. } | Stmt::DefineMany { show, .. } => show.is_some(),
+        Stmt::Given | Stmt::Constraint { .. } => false,
     }
 }
 
@@ -707,6 +708,25 @@ impl Out {
         self.sentinel(Piece { text: k.to_string(), kind: Kind::Node(k) }, &text);
     }
 
+    /// The names of a multiple definition: a bracketed column, one name to a row
+    /// (`[■(a@b)]`). Like [`Out::matrix`], its tree is built cell by cell and stands in the
+    /// parsed text as one sentinel.
+    fn name_column(&mut self, names: &[String]) {
+        let mut text = String::from("[■(");
+        let mut rows: Vec<Vec<Arg>> = Vec::with_capacity(names.len());
+        for (k, name) in names.iter().enumerate() {
+            if k > 0 {
+                text.push('@');
+            }
+            rows.push(vec![built(|o| o.name(name), &mut text)]);
+        }
+        text.push_str(")]");
+        self.linear.push_str(&text);
+        let k = self.nodes.len();
+        self.nodes.push(bracketed(rows));
+        self.sentinel(Piece { text: k.to_string(), kind: Kind::Node(k) }, &text);
+    }
+
     /// A piecewise: a brace open on the left only, over a matrix of one row per case, its value
     /// then `if` and its condition, and a last row of `otherwise`'s value then `otherwise`
     /// (`{■(0.4&"if "T≤900 "°F"@0.7&"otherwise")┤`). The words are upright. Like
@@ -908,6 +928,17 @@ fn write_stmt(stmt: &Stmt, out: &mut Out) {
             write_expr(body, out);
         }
         Stmt::Eval { expr, .. } => write_expr(expr, out),
+        Stmt::Given => out.name_piece("Given", Kind::Upright),
+        // An equation shows as the comparison it is: the bold `=` of `==`, never mistaken for the
+        // `=` that shows a result.
+        Stmt::Constraint { lhs, rhs } => {
+            write_expr(&Expr::Compare { first: Box::new(lhs.clone()), rest: vec![(Cmp::Eq, rhs.clone())] }, out);
+        }
+        Stmt::DefineMany { names, body, .. } => {
+            out.name_column(names);
+            out.text("≔");
+            write_expr(body, out);
+        }
     }
 }
 
@@ -937,9 +968,15 @@ fn prec(e: &Expr) -> u8 {
         Expr::Binary(Op::Pow, ..) => POWER,
         Expr::Binary(Op::Neg, ..) => SUM,
         // The summed term is grouped after the ∑, so a sum is a unit wherever it stands.
-        Expr::Num(_) | Expr::Text(_) | Expr::Name(_) | Expr::Call(..) | Expr::Abs(_) | Expr::Matrix { .. } | Expr::Index(..) | Expr::Sum { .. } => {
-            ATOM
-        }
+        Expr::Num(_)
+        | Expr::Text(_)
+        | Expr::Name(_)
+        | Expr::Call(..)
+        | Expr::Abs(_)
+        | Expr::Matrix { .. }
+        | Expr::Index(..)
+        | Expr::Sum { .. }
+        | Expr::Solve { .. } => ATOM,
     }
 }
 
@@ -1027,7 +1064,9 @@ fn ends_in_script(e: &Expr) -> bool {
         match e {
             Expr::Num(v) => return exponential(*v),
             Expr::Name(n) => return n.contains('_') && !is_unit(n),
-            Expr::Text(_) | Expr::Quantity(..) | Expr::Abs(_) | Expr::Matrix { .. } | Expr::Cases { .. } | Expr::Sum { .. } => return false,
+            Expr::Text(_) | Expr::Quantity(..) | Expr::Abs(_) | Expr::Matrix { .. } | Expr::Cases { .. } | Expr::Sum { .. } | Expr::Solve { .. } => {
+                return false;
+            }
             Expr::Call(..) => return is_sqrt(e),
             Expr::Index(..) | Expr::Binary(Op::Pow | Op::Div, ..) => return true,
             Expr::Unary(_, a) | Expr::Binary(_, _, a) | Expr::Logic(_, _, a) | Expr::Not(a) => e = a,
@@ -1127,7 +1166,7 @@ fn write_expr(root: &Expr, out: &mut Out) {
                 todo.push(Step::Text(if doubled { "((" } else { "(" }));
                 if applied {
                     out.text(name);
-                } else if funcs::is_builtin(name) || name == "if" {
+                } else if funcs::is_builtin(name) || funcs::is_solver_name(name) || name == "if" {
                     out.name_piece(name, Kind::Upright);
                 } else {
                     out.name(name);
@@ -1158,6 +1197,8 @@ fn write_expr(root: &Expr, out: &mut Out) {
             Expr::Matrix { cols, items, .. } => out.matrix(*cols, items),
             Expr::Cases { cases, otherwise } => out.cases(cases, otherwise.as_deref()),
             Expr::Sum { index, first, second, last, body } => out.sum(index, (first, second.as_deref(), last), body),
+            // Shown as the call it was written as, `Find(x, y)`: its equations are above it.
+            Expr::Solve { kind, unknowns, .. } => write_solve(*kind, unknowns, out),
             Expr::Index(..) | Expr::Range { .. } => push_array_syntax(e, &mut todo, out),
             Expr::Binary(op, a, b) => match op {
                 Op::Add | Op::Sub | Op::Neg => {
@@ -1198,6 +1239,19 @@ fn write_expr(root: &Expr, out: &mut Out) {
             },
         }
     }
+}
+
+/// A resolved solve block as the call it came from: the upright `Find` or `Minerr` and its unknowns.
+fn write_solve(kind: SolveKind, unknowns: &[String], out: &mut Out) {
+    out.name_piece(kind.name(), Kind::Upright);
+    out.text("(");
+    for (k, unknown) in unknowns.iter().enumerate() {
+        if k > 0 {
+            out.text(",");
+        }
+        out.name(unknown);
+    }
+    out.text(")");
 }
 
 /// Push the steps of an index or a range (`e` is one of them). The name of an index is written at
