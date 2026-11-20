@@ -271,7 +271,12 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(notice) = super::calc::take_open_notice() {
         s.status = notice;
     }
-    s.path = Some(path.into());
+    if std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("xmcd")) {
+        s.path = None;
+        s.dirty = true;
+    } else {
+        s.path = Some(path.into());
+    }
     // A Markdown file's own text, for the view to show and Save to write back as it is.
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
         s.md_file = markdown_file_text(path, v);

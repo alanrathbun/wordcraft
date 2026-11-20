@@ -9,6 +9,7 @@ description = "WordCraft import/export: plain text, Markdown, HTML, RTF, OpenDoc
 workspace = true
 
 [dependencies]
+wordcraft-calc = { workspace = true }
 wordcraft-doc = { workspace = true }
 wordcraft-docx = { workspace = true }
 craft-rtf = { workspace = true }

@@ -1409,3 +1409,185 @@ fn deep_calculations_recalculate_on_a_small_stack() {
     });
     small.expect("a thread to run on").join().expect("recalculated without failing");
 }
+#[test]
+fn xmcd_opens_as_an_unsaved_document_with_live_calculations() {
+    let worksheet = br#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+        <settings><calculation><builtInVariables array-origin="1"/></calculation></settings>
+        <regions>
+            <region top="40"><math><m:eval>
+                <m:provenance><m:id>value</m:id></m:provenance><m:result><m:real>999</m:real></m:result>
+            </m:eval></math></region>
+            <region top="10"><text><p>Test <b>worksheet</b> &amp; notes</p></text></region>
+            <region top="20"><math><m:provenance><m:define><m:id>value</m:id>
+                <m:apply><m:pow/><m:real>-2</m:real><m:real>2</m:real></m:apply>
+            </m:define></m:provenance></math></region>
+            <region top="30"><area><region top="1"><math><m:define><m:id>value</m:id>
+                <m:apply><m:plus/><m:id>value</m:id><m:real>3</m:real></m:apply>
+            </m:define></math></region></area></region>
+            <region top="50" region-id="42"><component/></region>
+        </regions>
+    </worksheet>"#;
+    let mut session = Session::new(Document::default());
+    run(&mut session, "file.open", json!({"path":"test.XMCD", "data":crate::cmd::insert::base64_encode(worksheet)}));
+    assert!(session.path.is_none());
+    assert!(session.dirty);
+    assert_eq!(session.doc.calc_settings.as_ref().unwrap().origin, 1);
+    let paragraphs: Vec<_> = session.doc.body.iter().filter_map(|block| block.as_para()).collect();
+    assert_eq!(paragraphs[0].text, "Test worksheet & notes");
+    assert_eq!(paragraphs[4].text, "[Mathcad region 42: component was not imported]");
+    let InlineObject::Equation { linear, calc: Some(calc), .. } = &paragraphs[3].objects[0] else {
+        panic!("expected a live calculation");
+    };
+    assert_eq!(calc.source, "valueb =");
+    assert!(linear.contains('7'), "{linear}");
+    assert!(!linear.contains("999"), "{linear}");
+    let bytes = crate::io::save_bytes("imported.docx", &session.doc).unwrap();
+    let reopened = crate::io::open_bytes("imported.docx", &bytes).unwrap();
+    assert_eq!(reopened.calc_settings.as_ref().unwrap().origin, 1);
+    let paragraph = reopened.body[3].as_para().unwrap();
+    assert!(matches!(&paragraph.objects[0], InlineObject::Equation { calc: Some(calc), .. } if calc.source == "valueb ="));
+}
+
+#[test]
+fn xmcd_rejects_malformed_xml_and_dtds() {
+    for bytes in [
+        b"<worksheet xmlns='http://schemas.mathsoft.com/worksheet30'><regions>".as_slice(),
+        b"<!DOCTYPE worksheet><worksheet xmlns='http://schemas.mathsoft.com/worksheet30'><regions/></worksheet>".as_slice(),
+    ] {
+        assert!(crate::io::open_bytes("test.xmcd", bytes).is_err());
+    }
+}
+
+#[test]
+fn xmcd_displays_a_powered_result_unit_with_a_superscript() {
+    let worksheet = br#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+        <regions><region><math><m:eval>
+            <m:apply><m:mult/><m:real>22</m:real><m:apply><m:pow/><m:id>ft</m:id><m:real>3</m:real></m:apply></m:apply>
+            <m:unitOverride><m:apply><m:pow/><m:id>ft</m:id><m:real>3</m:real></m:apply></m:unitOverride>
+        </m:eval></math></region></regions>
+    </worksheet>"#;
+    let doc = crate::io::open_bytes("volume.xmcd", worksheet).unwrap();
+    let paragraph = doc.body[0].as_para().unwrap();
+    assert!(matches!(&paragraph.objects[0], InlineObject::Equation { calc: Some(calc), linear, .. }
+        if calc.source.ends_with("= ? ft³") && linear.ends_with("=22 \"ft³\"")));
+}
+
+#[test]
+fn xmcd_displays_compound_result_units_as_stacked_fractions() {
+    let worksheet = br#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+        <regions><region><math><m:eval>
+            <m:apply><m:div/><m:id>lbm</m:id><m:apply><m:pow/><m:id>ft</m:id><m:real>3</m:real></m:apply></m:apply>
+            <m:unitOverride><m:apply><m:div/><m:id>lbm</m:id>
+                <m:apply><m:pow/><m:id>ft</m:id><m:real>3</m:real></m:apply>
+            </m:apply></m:unitOverride>
+        </m:eval></math></region></regions>
+    </worksheet>"#;
+    use wordcraft_doc::math::{FracKind, MNode, ScriptKind};
+    let doc = crate::io::open_bytes("density.xmcd", worksheet).unwrap();
+    let paragraph = doc.body[0].as_para().unwrap();
+    let InlineObject::Equation { calc: Some(calc), linear, math, .. } = &paragraph.objects[0] else {
+        panic!("expected a live density calculation");
+    };
+    assert!(calc.source.ends_with("= ? lbm/ft³"));
+    assert!(linear.ends_with("=1 \"lbm/ft³\""));
+    assert!(
+        matches!(math.nodes.last(), Some(MNode::Frac { kind: FracKind::Bar, num, den })
+        if matches!(num.as_slice(), [MNode::Run(run)] if run.text == "lbm")
+            && matches!(den.as_slice(), [MNode::Script { kind: ScriptKind::Sup, .. }])),
+        "{:?}",
+        math.nodes
+    );
+}
+
+#[test]
+fn xmcd_imports_postfix_temperature_literals_with_a_display_unit() {
+    let worksheet = br#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+        <regions><region><math><m:define><m:id subscript="H2O">T</m:id><m:eval>
+            <m:apply fixity="postfix"><m:id>&#176;F</m:id><m:real>40</m:real></m:apply>
+            <m:unitOverride><m:id>R</m:id></m:unitOverride>
+        </m:eval></m:define></math></region>
+        <region><math><m:eval><m:apply><m:mult/><m:real>500</m:real><m:id>R</m:id></m:apply>
+            <m:unitOverride><m:id>&#176;R</m:id></m:unitOverride>
+        </m:eval></math></region>
+        <region><math><m:define><m:id>R</m:id><m:real>2</m:real></m:define></math></region>
+        <region><math><m:eval><m:id>R</m:id></m:eval></math></region></regions>
+    </worksheet>"#;
+    let doc = crate::io::open_bytes("temperature.xmcd", worksheet).unwrap();
+    let paragraph = doc.body[0].as_para().unwrap();
+    assert!(
+        matches!(&paragraph.objects[0], InlineObject::Equation { calc: Some(calc), linear, .. }
+        if calc.source == "T_H2O := (40 °F) = ? °R" && linear.contains("499.67")),
+        "{:?}",
+        paragraph.objects
+    );
+    let literal = doc.body[1].as_para().unwrap();
+    assert!(matches!(&literal.objects[0], InlineObject::Equation { calc: Some(calc), linear, .. }
+        if calc.source == "(500 * °R) = ? °R" && linear.contains("500")));
+    let variable = doc.body[3].as_para().unwrap();
+    assert!(matches!(&variable.objects[0], InlineObject::Equation { calc: Some(calc), linear, .. }
+        if calc.source == "R =" && linear.ends_with('2')));
+}
+
+#[test]
+fn xmcd_normalizes_dotted_names_without_merging_distinct_variables() {
+    let worksheet = br#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+        <regions>
+            <region><math><m:define><m:id subscript="100.gage">P</m:id>
+                <m:apply><m:mult/><m:real>100</m:real><m:id>psi</m:id></m:apply>
+            </m:define></math></region>
+            <region><math><m:eval><m:id subscript="100.gage">P</m:id>
+                <m:unitOverride><m:id>psi</m:id></m:unitOverride>
+            </m:eval></math></region>
+            <region><math><m:define><m:id>tank.max.gage</m:id><m:real>7</m:real></m:define></math></region>
+            <region><math><m:define><m:id>tank_max_gage</m:id><m:real>2</m:real></m:define></math></region>
+            <region><math><m:eval><m:apply><m:minus/><m:id>tank.max.gage</m:id><m:id>tank_max_gage</m:id></m:apply></m:eval></math></region>
+        </regions>
+    </worksheet>"#;
+    let doc = crate::io::open_bytes("pressure.xmcd", worksheet).unwrap();
+    let pressure = doc.body[1].as_para().unwrap();
+    assert!(matches!(&pressure.objects[0], InlineObject::Equation { calc: Some(calc), linear, .. }
+        if calc.source == "P_100_gage = ? psi" && linear.contains("100")));
+    let last = doc.body.last().unwrap().as_para().unwrap();
+    assert!(
+        matches!(&last.objects[0], InlineObject::Equation { calc: Some(calc), linear, .. }
+        if calc.source == "(tank_max_gage_2 - tank_max_gage) =" && linear.ends_with('5')),
+        "{:?}",
+        last.objects
+    );
+}
+
+#[test]
+fn xmcd_solves_complete_blocks_only() {
+    let template = r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+        <regions>
+            <region><math><m:apply><m:equal/><m:id>unbound</m:id><m:real>4</m:real></m:apply></math></region>
+            <region><math><m:define><m:id>in</m:id><m:real>1</m:real></m:define></math></region>
+            <region region-id="2"><math><m:id>Given</m:id></math></region>
+            <region><math><m:apply><m:equal/><m:id>in</m:id><m:real>4</m:real></m:apply></math></region>
+            EXTRA
+            <region><math><m:define><m:id>in</m:id>
+                <m:eval><m:parens><m:apply><m:Find auto-method="true"/><m:id>in</m:id></m:apply></m:parens></m:eval>
+            </m:define></math></region>
+        </regions>
+    </worksheet>"#;
+    let doc = crate::io::open_bytes("solver.xmcd", template.replace("EXTRA", "").as_bytes()).unwrap();
+    let standalone = doc.body[0].as_para().unwrap();
+    assert!(
+        matches!(&standalone.objects[0], InlineObject::Equation { linear, calc: None, .. } if linear.contains("unbound") && !linear.contains('⚠'))
+    );
+    let given = doc.body[2].as_para().unwrap();
+    assert!(matches!(&given.objects[0], InlineObject::Equation { calc: Some(calc), .. } if calc.source == "Given"));
+    let last = doc.body.last().unwrap().as_para().unwrap();
+    assert!(
+        matches!(&last.objects[0], InlineObject::Equation { linear, calc: Some(calc), .. }
+        if calc.source == "inc := (Find(inb)) =" && linear.ends_with('4')),
+        "{:?}",
+        last.objects
+    );
+
+    let unsupported = template.replace("EXTRA", "<region><math><m:program/></math></region>");
+    let doc = crate::io::open_bytes("solver.xmcd", unsupported.as_bytes()).unwrap();
+    assert!(doc.plain_text(wordcraft_doc::StoryRef::Body).contains("solve block with an unsupported expression"));
+    let last = doc.body.last().unwrap().as_para().unwrap();
+    assert!(matches!(&last.objects[0], InlineObject::Equation { linear, .. } if !linear.contains('4')));
+}

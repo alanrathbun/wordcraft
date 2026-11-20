@@ -90,6 +90,12 @@ pub fn display(stmt_src: &str, shown: Option<&Formatted>, state: &CalcState) -> 
     rendered(&parse(stmt_src), stmt_src, shown.as_ref(), state).linear
 }
 
+/// Render an equality for display outside a solve block, with no result or calculation state.
+pub fn standalone_equality(lhs: Expr, rhs: Expr) -> (String, Math) {
+    let display = rendered(&Ok(Stmt::Constraint { lhs, rhs }), "", None, &CalcState::Fresh);
+    (display.linear, Math { nodes: display.math, ..Math::default() })
+}
+
 /// A display: the linear text and the math tree to store on the equation.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Rendered {
@@ -155,11 +161,19 @@ fn push_value(f: &Formatted, linear: &mut String, math: &mut Arg) {
     push_unit(&f.unit, linear, math);
 }
 
-/// ` "text"` after a number or a bracket: upright, set apart by a thin space. Nothing when empty.
+/// Units retain their quoted linear text for result recovery. Built-up math displays the
+/// same unit expression with upright symbols, fractions and scripts.
 fn push_unit(text: &str, linear: &mut String, math: &mut Arg) {
     if !text.is_empty() {
         linear.push_str(&format!(" \"{text}\""));
-        math.push(MNode::Run(unit_run(format!("{THIN_SPACE}{text}"))));
+        if text.contains(['/', '^', '·', '*', '⋅', '('])
+            && let Ok(Stmt::Eval { expr, .. }) = parse(&format!("{text} ="))
+        {
+            math.push(MNode::Run(unit_run(THIN_SPACE.to_string())));
+            math.extend(cell(&expr, &mut String::new()));
+        } else {
+            math.push(MNode::Run(unit_run(format!("{THIN_SPACE}{text}"))));
+        }
     }
 }
 

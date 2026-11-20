@@ -697,6 +697,28 @@ math that reads correctly in Word, and reopen live in WordCraft. A text column's
 ordinary Word table; if one is edited in Word, the new values are used and the status bar says so,
 as for other calculation data.
 
+## Importing a Mathcad worksheet
+
+Open a Mathcad 14 or 15 `.xmcd` file with **File › Open**. WordCraft creates an
+unsaved document. Save it as `.docx` to keep the editable calculations. You can
+also run `wordcraft-cli convert worksheet.xmcd worksheet.docx`.
+
+The importer lays out text and calculations in reading order and recalculates
+them in WordCraft. It reads definitions, evaluations, functions, units, matrices,
+ranges, and supported `Given`/`Find` blocks. Repeated definitions get distinct
+names, such as `T_4b`, and later references use the new name. The original worksheet
+is left alone.
+
+Periods in imported names become underscores, so `P_100.gage` becomes
+`P_100_gage`. Adjacent separators are combined, and a suffix keeps names
+distinct if they would otherwise become identical.
+
+Review the imported results against Mathcad before using them. WordCraft uses
+its own calculation and array rules, including element-wise multiplication
+for arrays. Unsupported regions such as programs,
+plots, and Excel components are marked in the document. Page layout, rich text
+formatting, and cached Mathcad results are not carried over.
+
 ## Solving
 
 A calculation can solve equations, as Mathcad's solve blocks do: you write the equations, give a
@@ -869,11 +891,16 @@ Where the solve stopped because no change of the unknowns makes the sides any cl
 that contradict each other), only the sides' own sizes count, so a near miss there doesn't pass.
 Sides that are exactly equal always hold.
 
+Repeated roots, such as `(x - 2)^2 == 0`, can be rejected if the solver stops
+before it reaches the root. A very large difference in scale between the starting
+guess and the expected answer can also make the result unreliable. Check the
+equations at the returned value in those cases.
+
 If `Find` runs out of steps (200) at a point where every equation already holds, it returns that
 point; otherwise it is the "didn't converge" error.
 
-`Find` checks every equation at its answer before it returns, so a result is never shown for
-equations that aren't satisfied. Every try of the equations also counts against the limit on a
+`Find` checks every equation against the tolerance before it returns. Every try of the
+equations also counts against the limit on a
 document's work, so a solve can't freeze the document: a solve that reaches that limit shows the
 usual "too complex to calculate" error (or "too complex", for one nested too deeply), not "didn't
 converge".

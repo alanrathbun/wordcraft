@@ -24,6 +24,7 @@ pub const OPEN_EXTS: &[&str] = &[
     "odt",
     "ott",
     "fodt",
+    "xmcd",
     "tex",
     "latex",
     "ltx",
