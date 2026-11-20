@@ -31,8 +31,8 @@ fn sources(a: &WordApp) -> Vec<String> {
 
 /// The open source box, if the dialog is one.
 fn calc_box(a: &WordApp) -> Option<calc_ui::CalcBox> {
-    match a.dialog.as_ref() {
-        Some(dialogs::Dialog::Calc(d)) => match &**d {
+    match a.calc_dialog.as_ref() {
+        Some(d) => match d {
             CalcDialog::Source(b) => Some(b.clone()),
             _ => None,
         },
@@ -50,7 +50,7 @@ fn ready(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
 fn open_box(h: &mut egui_kittest::Harness<'static, WordApp>) {
     h.state_mut().run("insert.calculation", json!({})).unwrap();
     h.run_steps(3);
-    assert_eq!(h.state().dialog.as_ref().map(dialogs::Dialog::name), Some("calculation"));
+    assert_eq!(h.state().calc_dialog.as_ref().map(CalcDialog::name), Some("calculation"));
 }
 
 fn type_text(h: &mut egui_kittest::Harness<'static, WordApp>, text: &str) {
@@ -78,7 +78,7 @@ fn calc_box_commits_source() {
     let b = calc_box(h.state()).expect("the box is open");
     assert_eq!(b.source, "P \u{2254} 1500 lbf", "`:=` shows as the definition mark");
     enter(&mut h);
-    assert!(h.state().dialog.is_none(), "Enter commits and closes the box");
+    assert!(h.state().calc_dialog.is_none(), "Enter commits and closes the box");
     assert_eq!(sources(h.state()), ["P := 1500 lbf"]);
     assert_eq!(regions(h.state())[0].1.state, CalcState::Fresh);
     let texts: Vec<String> = h
@@ -96,7 +96,7 @@ fn calc_box_commits_source() {
     type_text(&mut h, "Q := 2 ft");
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(h.state().dialog.is_none());
+    assert!(h.state().calc_dialog.is_none());
     assert_eq!(sources(h.state()), ["P := 1500 lbf"]);
 }
 
@@ -119,18 +119,19 @@ fn double_click_opens_source() {
     // Replace the source and commit.
     select_all_in_box(&mut h);
     type_text(&mut h, "P := 2000 lbf");
+    assert_eq!(calc_ui::stored_source(&calc_box(h.state()).expect("the source box is open").source), "P := 2000 lbf");
     enter(&mut h);
-    assert!(h.state().dialog.is_none());
+    assert!(h.state().calc_dialog.is_none());
     assert_eq!(sources(h.state()), ["P := 2000 lbf"]);
     assert_eq!(regions(h.state())[0].1.id, region.id, "the same region");
 }
 
 /// A harness whose frames advance the clock (egui needs it to see a double-click or a hover).
 fn timed(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
-            app.logic(&ctx);
+            crate::test_harness::driver_logic(&ctx, app);
             app.ui(ui);
         },
         a,
@@ -191,7 +192,7 @@ fn duplicate_name_prompts_for_rename() {
     assert!(h.query_by_label("Go to existing").is_some(), "a duplicate can be gone to");
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Rename").click();
     h.run_steps(3);
-    assert!(h.state().dialog.is_none(), "Rename commits");
+    assert!(h.state().calc_dialog.is_none(), "Rename commits");
     assert_eq!(sources(h.state()), ["P := 1500 lbf", "P_1 := 2 lbf"]);
 }
 
@@ -214,7 +215,7 @@ fn a_name_of_several_prompts_for_rename() {
     assert_eq!(sources(h.state()), ["P := 1500 lbf"], "nothing inserted under the clashing name");
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Rename").click();
     h.run_steps(3);
-    assert!(h.state().dialog.is_none(), "Rename commits");
+    assert!(h.state().calc_dialog.is_none(), "Rename commits");
     assert_eq!(sources(h.state()), ["P := 1500 lbf", "[q; P_1] := [1; 2]"]);
 }
 
@@ -244,7 +245,7 @@ fn unit_name_prompts_for_rename() {
 fn options_dialog_sets_settings() {
     let mut a = app();
     a.run("calc.settings", json!({})).unwrap();
-    assert_eq!(a.dialog.as_ref().map(dialogs::Dialog::name), Some("calcOptions"));
+    assert_eq!(a.calc_dialog.as_ref().map(CalcDialog::name), Some("calcOptions"));
     assert!(a.session.doc.calc_settings.is_none(), "opening the dialog changes nothing");
     let mut h = ready(a);
     h.get_by_label("SI (metric)").click();
@@ -253,14 +254,14 @@ fn options_dialog_sets_settings() {
     h.run_steps(2);
     h.get_by_label("Gram (SI): gravity is g_0").click();
     h.run_steps(2);
-    if let Some(dialogs::Dialog::Calc(d)) = h.state_mut().dialog.as_mut()
-        && let CalcDialog::Options(f) = &mut **d
+    if let Some(d) = h.state_mut().calc_dialog.as_mut()
+        && let CalcDialog::Options(f) = d
     {
         f.precision = 5;
     }
     h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click();
     h.run_steps(3);
-    assert!(h.state().dialog.is_none());
+    assert!(h.state().calc_dialog.is_none());
     let s = h.state().session.doc.calc_settings.clone().expect("settings set");
     assert_eq!((s.system, s.precision, s.manual), (UnitSystem::Si, 5, true));
     assert_eq!(s.g, wordcraft_doc::calc::GMeans::Gram);
@@ -273,15 +274,15 @@ fn calc_value_picker_inserts_a_value() {
     a.run("insert.calculation", json!({"source": "P := 1500 lbf"})).unwrap();
     a.run("text.newParagraph", json!({})).unwrap();
     a.run("insert.calcValue", json!({})).unwrap();
-    let Some(dialogs::Dialog::Calc(d)) = a.dialog.clone() else { panic!("no dialog: {:?}", a.dialog.as_ref().map(dialogs::Dialog::name)) };
-    let CalcDialog::Value(mut f) = *d else { panic!("not the picker") };
+    let Some(d) = a.calc_dialog.clone() else { panic!("no dialog: {:?}", a.calc_dialog.as_ref().map(CalcDialog::name)) };
+    let CalcDialog::Value(mut f) = d else { panic!("not the picker") };
     assert_eq!(f.names, ["P"]);
     assert_eq!(f.name, "P");
     f.unit = "kip".into();
     f.precision_on = true;
     f.precision = 2;
     assert_eq!(f.params(), json!({"name": "P", "unit": "kip", "precision": 2}));
-    a.dialog = None;
+    a.calc_dialog = None;
     a.run("insert.calcValue", f.params()).unwrap();
     let fields: Vec<String> = a
         .session
@@ -498,7 +499,7 @@ fn calc_hover_shows_the_error_and_the_edited_bar() {
 fn calc_resolve_refusal_shows_in_the_status_bar() {
     let mut a = app();
     calc_ui::resolve(&mut a, 9999, "source");
-    let status = a.status_msg.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+    let status = a.status.as_ref().map(|status| status.text.as_str()).unwrap_or_default();
     assert!(status.contains("no calculation 9999"), "{status:?}");
 }
 
@@ -519,7 +520,7 @@ fn calc_go_to_existing_finds_a_definition_in_a_table() {
     assert_eq!(calc_box(h.state()).and_then(|b| b.prompt).and_then(|p| p.existing), Some(region.id));
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Go to existing").click();
     h.run_steps(3);
-    assert!(h.state().dialog.is_none(), "the box closes");
+    assert!(h.state().calc_dialog.is_none(), "the box closes");
     assert_eq!(h.state().session.sel.focus, owner, "the caret is at the owning region");
     assert_eq!(sources(h.state()), ["P := 1500 lbf"]);
 }
@@ -531,9 +532,9 @@ fn calc_keyboard_opens_the_source_box() {
     let mut a = app();
     a.run("insert.calculation", json!({"source": "P := 1500 lbf", "display": false})).unwrap();
     let mut h = ready(a);
-    h.state_mut().canvas.want_focus = true;
+    h.state_mut().canvas.focus_pending = true;
     h.run_steps(3);
-    assert!(h.state().canvas.focused, "the page has the keyboard");
+    assert!(h.state().canvas.focused(&h.ctx), "the page has the keyboard");
     let id = regions(h.state())[0].1.id;
     // F2 with the caret just after the calculation.
     h.key_press(egui::Key::F2);
@@ -541,12 +542,12 @@ fn calc_keyboard_opens_the_source_box() {
     assert_eq!(calc_box(h.state()).and_then(|b| b.editing), Some(id), "F2 opens the box on the calculation");
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(h.state().dialog.is_none());
+    assert!(h.state().calc_dialog.is_none());
     // Enter with the calculation selected.
     let (at, _) = regions(h.state()).remove(0);
     let end = Pos { off: at.off + '\u{FFFC}'.len_utf8(), ..at.clone() };
     h.state_mut().run("select.range", json!({"anchor": at, "focus": end})).unwrap();
-    h.state_mut().canvas.want_focus = true;
+    h.state_mut().canvas.focus_pending = true;
     h.run_steps(3);
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
@@ -555,17 +556,17 @@ fn calc_keyboard_opens_the_source_box() {
     h.run_steps(3);
     // Enter with the caret beside it: a new paragraph, no box.
     h.state_mut().run("caret.set", json!({"pos": end})).unwrap();
-    h.state_mut().canvas.want_focus = true;
+    h.state_mut().canvas.focus_pending = true;
     h.run_steps(3);
     let paragraphs = h.state().session.doc.paragraph_count();
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
-    assert!(h.state().dialog.is_none());
+    assert!(h.state().calc_dialog.is_none());
     assert_eq!(h.state().session.doc.paragraph_count(), paragraphs + 1);
     // Mod+Alt+= opens a new calculation.
     h.key_press_modifiers(egui::Modifiers { command: true, ctrl: !cfg!(target_os = "macos"), alt: true, ..Default::default() }, egui::Key::Equals);
     h.run_steps(3);
-    assert_eq!(h.state().dialog.as_ref().map(dialogs::Dialog::name), Some("calculation"));
+    assert_eq!(h.state().calc_dialog.as_ref().map(CalcDialog::name), Some("calculation"));
 }
 
 #[test]
@@ -728,9 +729,10 @@ fn right_click(h: &mut egui_kittest::Harness<'static, WordApp>, at: &Pos) {
 }
 
 /// The open context menu's item whose name starts `label` (the name carries its shortcut too).
-fn menu_item<'h>(h: &'h egui_kittest::Harness<'static, WordApp>, label: &str) -> Option<egui_kittest::Node<'h>> {
+fn menu_item<'h>(h: &'h egui_kittest::Harness<'static, WordApp>, label: &'h str) -> Option<egui_kittest::Node<'h>> {
     use egui_kittest::kittest::NodeT;
-    h.get_all_by_role(egui::accesskit::Role::Button).find(|n| n.accesskit_node().label().is_some_and(|l| l.trim_end() == label))
+    h.query_all(egui_kittest::kittest::By::new().label(label))
+        .find(|n| matches!(n.accesskit_node().role(), egui::accesskit::Role::Button | egui::accesskit::Role::MenuItem))
 }
 
 /// Right-click in a table: Use as Calculation Data marks it; the menu then offers Stop Using as
@@ -757,7 +759,7 @@ fn table_menu_marks_calculation_data() {
     assert_eq!(calc_ui::data_table_item(&a), None, "the caret after the table");
     a.session.sel = wordcraft_engine::Selection::caret(cell_pos(t, 1, 0));
     assert_eq!(calc_ui::data_table_item(&a), Some(("Use as Calculation Data", json!({"on": true}))));
-    assert!(crate::widgets::enabled(&a, "calc.dataTable"), "the item can be clicked");
+    assert!(crate::app::command_board::command_enabled(&a, "calc.dataTable"), "the item can be clicked");
     a.run("calc.dataTable", json!({"on": true})).unwrap();
     assert_eq!(calc_ui::data_table_item(&a), Some(("Stop Using as Calculation Data", json!({"on": false}))));
     // A table in a header: the command refuses there, so the menu doesn't offer it.
@@ -779,8 +781,8 @@ fn options_choose_array_origin() {
     assert!(h.query_by_label("Changing this renumbers every index, including quoted elements.").is_some(), "the renumbering note is shown");
     h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "1").click();
     h.run_steps(2);
-    let params = match h.state().dialog.as_ref() {
-        Some(dialogs::Dialog::Calc(d)) => match &**d {
+    let params = match h.state().calc_dialog.as_ref() {
+        Some(d) => match d {
             CalcDialog::Options(f) => f.params(),
             _ => panic!("not the options"),
         },
@@ -789,7 +791,7 @@ fn options_choose_array_origin() {
     assert_eq!(params["origin"], json!(1), "{params}");
     h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click();
     h.run_steps(3);
-    assert!(h.state().dialog.is_none());
+    assert!(h.state().calc_dialog.is_none());
     assert_eq!(h.state().session.doc.calc_settings.clone().map(|s| s.origin), Some(1));
     // Read back when the dialog opens again.
     assert_eq!(calc_ui::OptionsForm::read(&h.state().session.doc).origin, 1);
@@ -811,8 +813,8 @@ fn field_results(a: &WordApp) -> Vec<String> {
 }
 
 fn value_form(a: &WordApp) -> calc_ui::ValueForm {
-    match a.dialog.as_ref() {
-        Some(dialogs::Dialog::Calc(d)) => match &**d {
+    match a.calc_dialog.as_ref() {
+        Some(d) => match d {
             CalcDialog::Value(f) => f.clone(),
             _ => panic!("not the picker"),
         },
@@ -828,8 +830,8 @@ fn click_insert(h: &mut egui_kittest::Harness<'static, WordApp>) {
 }
 
 fn set_value_form(h: &mut egui_kittest::Harness<'static, WordApp>, change: impl FnOnce(&mut calc_ui::ValueForm)) {
-    if let Some(dialogs::Dialog::Calc(d)) = h.state_mut().dialog.as_mut()
-        && let CalcDialog::Value(f) = &mut **d
+    if let Some(d) = h.state_mut().calc_dialog.as_mut()
+        && let CalcDialog::Value(f) = d
     {
         change(f);
     }
@@ -872,7 +874,7 @@ fn calculated_value_takes_an_index() {
     // Other text: refused in the form with a hint; nothing is sent.
     set_value_form(&mut h, |f| f.index = "first".into());
     click_insert(&mut h);
-    assert!(h.state().dialog.is_some(), "the form stays open");
+    assert!(h.state().calc_dialog.is_some(), "the form stays open");
     let message = value_form(h.state()).message;
     assert!(!message.is_empty(), "a hint says why");
     assert!(h.query_by_label(&message).is_some(), "the hint is visible: {message}");
@@ -884,7 +886,7 @@ fn calculated_value_takes_an_index() {
     });
     click_insert(&mut h);
     assert_eq!(value_form(h.state()).message, "x isn't a vector");
-    assert!(h.query_by_label("x isn't a vector").is_some());
+    assert!(h.query_all(egui_kittest::kittest::By::new().label("x isn't a vector")).next().is_some());
     assert!(field_results(h.state()).is_empty(), "nothing inserted");
     // An element of the matrix, typed into the box.
     set_value_form(&mut h, |f| {
@@ -896,7 +898,7 @@ fn calculated_value_takes_an_index() {
     type_text(&mut h, "1, 0");
     assert_eq!(value_form(h.state()).index, "1, 0", "typed into the box");
     click_insert(&mut h);
-    assert!(h.state().dialog.is_none(), "inserted");
+    assert!(h.state().calc_dialog.is_none(), "inserted");
     assert_eq!(field_results(h.state()), ["3"]);
 }
 

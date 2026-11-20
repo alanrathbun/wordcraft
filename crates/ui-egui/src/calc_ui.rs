@@ -7,7 +7,7 @@
 //! All the work is the engine's: the box ends in `insert.calculation` or `calc.setSource`, the
 //! prompt asks `calc.checkName`, the picker runs `insert.calcValue`, the options `calc.settings`,
 //! the bar `calc.resolveEdited` and the table item `calc.dataTable`. Shown through
-//! [`crate::dialogs::Dialog::Calc`].
+//! the calculation dialog.
 
 use egui::{Pos2, Ui, vec2};
 use serde::Serialize;
@@ -87,6 +87,78 @@ pub fn open(name: &str, app: &mut WordApp) -> Option<CalcDialog> {
         "calcOptions" => CalcDialog::Options(OptionsForm::read(&app.session.doc)),
         _ => return None,
     })
+}
+
+pub(crate) fn open_dialog(app: &mut WordApp, name: &str) -> bool {
+    if let Some(dialog) = open(name, app) {
+        app.calc_dialog = Some(dialog);
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
+    let Some(mut dialog) = app.calc_dialog.take() else { return };
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("calc-key-frame"), frame));
+    let id = egui::Id::unique(("calculation-dialog", dialog.name()));
+    static SUPERSCRIPTS: std::sync::Mutex<FaceMemo> = std::sync::Mutex::new(None);
+    install_font(ctx, "calc-define", define_mark_face());
+    install_font(ctx, "calc-logic", logic_mark_face());
+    install_font(ctx, "calc-superscripts", borrowed_face(&SUPERSCRIPTS, &['⁻', '¹']));
+    let mut open = true;
+    let mut window = egui::Window::new(crate::tl!(dialog.title())).id(id).collapsible(false).resizable(false).open(&mut open);
+    window = if let Some(at) = dialog.anchor() { window.fixed_pos(at) } else { window.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO) };
+    let closed = window
+        .show(ctx, |ui| {
+            ui.set_min_width(340.0);
+            body(app, ui, &mut dialog)
+        })
+        .and_then(|response| response.inner)
+        .unwrap_or(false);
+    if open && !closed {
+        app.calc_dialog = Some(dialog);
+    } else {
+        ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
+        app.canvas.focus_page_after_pass();
+    }
+}
+
+pub(crate) fn held_keys_this_frame(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<u64>(egui::Id::unique("calc-key-frame"))) == Some(ctx.cumulative_frame_nr())
+}
+
+fn install_font(ctx: &egui::Context, name: &str, face: Option<std::sync::Arc<wordcraft_fonts::FontFace>>) {
+    let key = egui::Id::unique(name);
+    if let Some(face) = face
+        && !ctx.data(|data| data.get_temp::<bool>(key)).unwrap_or(false)
+    {
+        let mut font = egui::FontData::from_owned(face.data().to_vec());
+        font.index = face.index();
+        use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+        ctx.add_font(FontInsert::new(name, font, vec![InsertFontFamily { family: egui::FontFamily::Proportional, priority: FontPriority::Lowest }]));
+        ctx.data_mut(|data| data.insert_temp(key, true));
+    }
+}
+
+fn cancel_key_pressed(ui: &Ui) -> bool {
+    ui.input(|input| {
+        input.key_pressed(egui::Key::Escape) || (cfg!(target_os = "macos") && input.modifiers.command && input.key_pressed(egui::Key::Period))
+    })
+}
+
+fn buttons(ui: &mut Ui, label: &str) -> (bool, bool) {
+    ui.add_space(8.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let cancel = ui.button(tl!("Cancel")).clicked() || cancel_key_pressed(ui);
+        let confirm = ui.button(label).clicked() || ui.input(|input| input.key_pressed(egui::Key::Enter));
+        (confirm, cancel)
+    })
+    .inner
 }
 
 /// Draws the dialog; returns true to close it.
@@ -654,7 +726,8 @@ fn source_ui(app: &mut WordApp, ui: &mut Ui, b: &mut CalcBox) -> bool {
         .hint_text(tl!("For example: P := 1500 lbf"))
         .show(ui);
     out.response.response = out.response.response.clone().labelled_by(label.id);
-    if std::mem::take(&mut b.focus) {
+    if b.focus && !ui.input(|input| input.pointer.any_down()) {
+        b.focus = false;
         out.response.request_focus();
     }
     if out.response.changed() {
@@ -699,7 +772,7 @@ fn source_ui(app: &mut WordApp, ui: &mut Ui, b: &mut CalcBox) -> bool {
     error_line(ui, &b.message);
     ui.label(egui::RichText::new(tl!("Define with :=, show a result with = at the end (σ := P/A =).")).small().weak());
     let ok = if b.editing.is_some() { tl!("Update") } else { tl!("Insert") };
-    let (ok, cancel) = crate::dialogs::buttons(ui, ok);
+    let (ok, cancel) = buttons(ui, ok);
     if cancel {
         return true;
     }
@@ -730,16 +803,16 @@ fn prompt_ui(app: &mut WordApp, ui: &mut Ui, b: &mut CalcBox) -> bool {
     error_line(ui, &p.error);
     let duplicate = p.reason == "duplicate" && p.existing.is_some();
     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let escape = crate::dialogs::cancel_key_pressed(ui);
+    let escape = cancel_key_pressed(ui);
     let (mut rename, mut go, mut cancel) = (enter, false, escape);
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.with_layout(crate::rtl::far_side(ui, egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             cancel |= ui.button(tl!("Cancel")).clicked();
             if duplicate {
                 go |= ui.button(tl!("Go to existing")).clicked();
             }
-            rename |= ui.add(crate::widgets::primary_button(ui, tl!("Rename"))).clicked();
+            rename |= ui.button(tl!("Rename")).clicked();
         });
     });
     if cancel {
@@ -844,7 +917,7 @@ fn value_ui(app: &mut WordApp, ui: &mut Ui, f: &mut ValueForm) -> bool {
     } else {
         egui::Grid::new("calc_value_grid").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
             let label = ui.label(tl!("Variable"));
-            craft_ui::ComboBox::from_id_salt("calc_value_name")
+            egui::ComboBox::from_id_salt("calc_value_name")
                 .selected_text(f.name.clone())
                 .show_ui(ui, |ui| {
                     for n in &f.names {
@@ -872,7 +945,7 @@ fn value_ui(app: &mut WordApp, ui: &mut Ui, f: &mut ValueForm) -> bool {
         });
     }
     error_line(ui, &f.message);
-    let (ok, cancel) = crate::dialogs::buttons(ui, tl!("Insert"));
+    let (ok, cancel) = buttons(ui, tl!("Insert"));
     if cancel {
         return true;
     }
@@ -959,7 +1032,7 @@ fn options_ui(app: &mut WordApp, ui: &mut Ui, f: &mut OptionsForm) -> bool {
     ui.radio_value(&mut f.origin, 1, "1");
     ui.label(egui::RichText::new(tl!("Changing this renumbers every index, including quoted elements.")).small().weak());
     error_line(ui, &f.message);
-    let (ok, cancel) = crate::dialogs::buttons(ui, tl!("OK"));
+    let (ok, cancel) = buttons(ui, tl!("OK"));
     if cancel {
         return true;
     }
@@ -1002,10 +1075,18 @@ fn bar_key() -> egui::Id {
 
 /// The pointer is on the page at (`page`, `x`, `y`): over a calculation, an error or a stale
 /// result shows as a tooltip, and an edited-outside region brings up its bar.
-pub(crate) fn hover(app: &WordApp, ui: &Ui, layout: &wordcraft_layout::DocLayout, page: usize, x: f32, y: f32, story: StoryRef) {
-    let Some((at, _)) = layout.equation_hit(page, x, y, story) else { return };
-    let Some(region) = region_at(&app.session.doc, &at) else { return };
+pub(crate) fn hover(app: &mut WordApp, ui: &Ui) {
     let ctx = ui.ctx();
+    if app.modal_open() || app.canvas.context_menu_open || ctx.input(|input| input.pointer.any_down()) {
+        return;
+    }
+    let Some(pointer) = ctx.pointer_hover_pos().filter(|p| app.canvas.shown.view.contains(*p)) else { return };
+    let Some(page) = app.canvas.shown.pages.iter().find(|page| page.rect.contains(pointer)) else { return };
+    let point = page.to_page(pointer);
+    let page_index = page.page;
+    let story = app.session.sel.focus.story;
+    let Some((at, _)) = app.session.layout().equation_hit(page_index, point.x as f32, point.y as f32, story) else { return };
+    let Some(region) = region_at(&app.session.doc, &at) else { return };
     if region.state == CalcState::EditedOutside {
         let rect = ctx.data(|d| d.get_temp::<HoverBar>(bar_key())).filter(|h| h.id == region.id).and_then(|h| h.rect);
         let frame = ctx.cumulative_frame_nr();
@@ -1031,7 +1112,7 @@ pub fn bar_target(app: &WordApp) -> Option<(u64, Pos)> {
 /// Restore from calculation, or Keep Word's equation (`calc.resolveEdited`).
 pub(crate) fn bar(app: &mut WordApp, ctx: &egui::Context) {
     // Not over a dialog (the source box opens at the caret, where the bar would be).
-    if app.dialog.is_some() {
+    if app.modal_open() {
         return;
     }
     let pointer = ctx.pointer_hover_pos();
@@ -1080,7 +1161,7 @@ pub(crate) fn bar(app: &mut WordApp, ctx: &egui::Context) {
 /// `word` keeps the equation as edited (no longer a calculation).
 pub fn resolve(app: &mut WordApp, id: u64, keep: &str) {
     let _ = app.run("calc.resolveEdited", json!({"id": id, "keep": keep}));
-    app.canvas.want_focus = true;
+    app.canvas.focus_page_after_pass();
 }
 
 /// Where a data table's errors are marked: one marker per column with an error, on its heading
@@ -1161,14 +1242,16 @@ const TABLE_ERROR_MARK: &str = "⚠";
 /// messages on hover. Drawn over the page like the edited-outside [`bar`], never written into the
 /// table's text; only where the cell is in view, and not over a dialog.
 pub(crate) fn table_markers(app: &mut WordApp, ctx: &egui::Context) {
-    if app.dialog.is_some() {
+    if app.modal_open() {
         return;
     }
-    let Some(view) = app.canvas.viewport else { return };
+    let view = app.canvas.shown.view;
     let tables = erroring_tables(&app.session.doc.body);
     if tables.is_empty() {
         return;
     }
+    static WARNING: std::sync::Mutex<FaceMemo> = std::sync::Mutex::new(None);
+    install_font(ctx, "calc-warning", borrowed_face(&WARNING, &['⚠']));
     let layout = app.session.layout();
     let mut marks = Vec::new();
     for (path, errors) in tables {
@@ -1188,8 +1271,9 @@ pub(crate) fn table_markers(app: &mut WordApp, ctx: &egui::Context) {
         let id = egui::Id::unique("calc_table_marker").with((path.0, col, page));
         egui::Area::new(id).order(egui::Order::Foreground).pivot(egui::Align2::RIGHT_TOP).fixed_pos(corner).constrain(false).show(ctx, |ui| {
             let red = ui.visuals().error_fg_color;
-            let mark =
-                ui.add(egui::Label::new(egui::RichText::new(TABLE_ERROR_MARK).color(red).strong()).sense(egui::Sense::hover()).selectable(false));
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let label = if ui.fonts_mut(|fonts| fonts.has_glyph(&font, '⚠')) { TABLE_ERROR_MARK } else { "!" };
+            let mark = ui.add(egui::Label::new(egui::RichText::new(label).color(red).strong()).sense(egui::Sense::hover()).selectable(false));
             if mark.hovered() {
                 egui::Tooltip::always_open(ctx.clone(), ui.layer_id(), id.with("tip"), egui::PopupAnchor::Pointer).show(|ui| {
                     ui.label(&text);
