@@ -355,6 +355,11 @@ fn decode_superscript(run: &[char]) -> Result<i32, CalcError> {
     }
 }
 
+/// Source ranges of identifier tokens, excluding quoted text and keywords.
+pub fn identifier_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
+    lex(source).unwrap_or_default().into_iter().filter_map(|token| matches!(token.kind, Kind::Name(_)).then_some(token.start..token.end)).collect()
+}
+
 fn lex(src: &str) -> Result<Vec<Tok>, CalcError> {
     let mut toks: Vec<Tok> = Vec::new();
     let mut chars = src.char_indices().peekable();

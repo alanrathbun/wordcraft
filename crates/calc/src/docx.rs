@@ -137,9 +137,9 @@ pub fn export(doc: &Document) -> (Document, CalcStore) {
             let text = canonical(linear, math);
             let fingerprint =
                 if region.state == CalcState::EditedOutside { fnv1a64(&[EDITED_SALT, text.as_bytes()]) } else { fnv1a64(&[text.as_bytes()]) };
-            let CalcRegion { source, unit, precision, numbered, .. } = *region;
+            let CalcRegion { result_format, worksheet_order, source, unit, precision, numbered, .. } = *region;
             if let Some(slot) = stored.get_mut(i) {
-                *slot = Some(StoredRegion { id, source, unit, precision, numbered, fingerprint });
+                *slot = Some(StoredRegion { result_format, worksheet_order, id, source, unit, precision, numbered, fingerprint });
             }
             let control = ContentControl {
                 tag: format!("{CALC_TAG_PREFIX}{id}"),
@@ -156,7 +156,53 @@ pub fn export(doc: &Document) -> (Document, CalcStore) {
     }
     let tables = export_tables(doc, &mut copy, &found);
     let settings = doc.calc_settings.clone().unwrap_or_default();
-    (copy, CalcStore { settings, regions: stored.into_iter().flatten().collect(), tables })
+    let plots = save_plots(&mut copy);
+    (copy, CalcStore { settings, regions: stored.into_iter().flatten().collect(), tables, plots })
+}
+
+const PLOT_TAG: &str = "wordcraft-plot:";
+
+fn save_plots(doc: &mut Document) -> Vec<wordcraft_doc::calc::StoredPlot> {
+    let mut stored = Vec::new();
+    for path in doc.para_paths(StoryRef::Body) {
+        let Ok(p) = doc.para_mut(StoryRef::Body, &path) else { continue };
+        for off in p.object_offsets().into_iter().rev() {
+            let Some(InlineObject::Graphic { graphic, .. }) = p.object_at(off) else { continue };
+            let Some(plot) = graphic.chart.as_ref().and_then(|chart| chart.plot.clone()) else { continue };
+            let id = stored.len() as u64 + 1;
+            let control =
+                ContentControl { tag: format!("{PLOT_TAG}{id}"), title: "Function Plot".into(), kind: ControlKind::RichText, ..Default::default() };
+            let props = p.props_of_char(off).clone();
+            if p.insert_object(off + OBJ.len_utf8(), InlineObject::ControlEnd, &props).is_ok() {
+                let _ = p.insert_object(off, InlineObject::ControlStart { control: Box::new(control) }, &props);
+                stored.push(wordcraft_doc::calc::StoredPlot { id, plot });
+            }
+        }
+    }
+    stored
+}
+
+fn restore_plots(doc: &mut Document, plots: Vec<wordcraft_doc::calc::StoredPlot>) {
+    let mut plots = unique_by_id(plots.into_iter().map(|record| (record.id, record.plot)));
+    let mut controls: Vec<_> = doc
+        .control_ranges(StoryRef::Body)
+        .into_iter()
+        .filter_map(|r| Some((r.control.tag.strip_prefix(PLOT_TAG)?.parse::<u64>().ok()?, r)))
+        .collect();
+    controls.sort_by(|(_, a), (_, b)| (&b.start.path, b.start.off).cmp(&(&a.start.path, a.start.off)));
+    for (id, control) in controls {
+        if control.start.path != control.end.path {
+            continue;
+        }
+        let Some(plot) = plots.remove(&id) else { continue };
+        let Ok(p) = doc.para_mut(StoryRef::Body, &control.start.path) else { continue };
+        let off = control.start.off + OBJ.len_utf8();
+        let Some(InlineObject::Graphic { graphic, .. }) = p.object_at_mut(off) else { continue };
+        let Some(chart) = std::sync::Arc::make_mut(graphic).chart.as_mut() else { continue };
+        std::sync::Arc::make_mut(chart).plot = Some(plot);
+        let _ = p.delete(control.end.off, control.end.off + OBJ.len_utf8());
+        let _ = p.delete(control.start.off, off);
+    }
 }
 
 /// Wrap each data table of `copy` (found in it as `found`) in its tagged content control and
@@ -261,6 +307,7 @@ pub fn import(doc: &mut Document, store: Option<CalcStore>) -> crate::RecalcRepo
     let mut by_id: HashMap<u64, StoredRegion> = HashMap::new();
     let mut by_table: HashMap<u64, StoredTable> = HashMap::new();
     if let Some(store) = store.filter(|s| s.regions.len().saturating_add(s.tables.len()) <= MAX_STORED_REGIONS) {
+        restore_plots(doc, store.plots);
         by_id = unique_by_id(store.regions.into_iter().map(|r| (r.id, r)));
         by_table = unique_by_id(store.tables.into_iter().map(|t| (t.id, t)));
         doc.calc_settings = (store.settings != CalcSettings::default()).then_some(store.settings);
@@ -286,8 +333,8 @@ pub fn import(doc: &mut Document, store: Option<CalcStore>) -> crate::RecalcRepo
         let Some(stored) = by_id.remove(&id) else { continue };
         if let Some(InlineObject::Equation { linear, math, calc, .. }) = p.objects.get_mut(k) {
             let state = if fingerprint(linear, math) == stored.fingerprint { CalcState::Fresh } else { CalcState::EditedOutside };
-            let StoredRegion { id, source, unit, precision, numbered, .. } = stored;
-            *calc = Some(Box::new(CalcRegion { id, source, unit, precision, numbered, state }));
+            let StoredRegion { result_format, worksheet_order, id, source, unit, precision, numbered, .. } = stored;
+            *calc = Some(Box::new(CalcRegion { result_format, worksheet_order, id, source, unit, precision, numbered, state }));
             p.touch();
         }
     }
@@ -494,7 +541,16 @@ mod tests {
             linear: String::new(),
             display: false,
             math: Math::default(),
-            calc: Some(Box::new(CalcRegion { id, source: source.into(), unit: None, precision: None, numbered: false, state: CalcState::Fresh })),
+            calc: Some(Box::new(CalcRegion {
+                result_format: None,
+                worksheet_order: None,
+                id,
+                source: source.into(),
+                unit: None,
+                precision: None,
+                numbered: false,
+                state: CalcState::Fresh,
+            })),
         };
         let mut p = Paragraph::with_text("", CharProps::default());
         p.insert_object(0, eq(1, "a := 1"), &CharProps { del: Some(1), ..Default::default() }).unwrap();

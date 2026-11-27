@@ -14,7 +14,7 @@ use wordcraft_calc::{
     CalcError, RecalcReport, calc_unchanged, check_new_name, check_quote_index, check_quote_unit, data_tables, defined_columns, defined_name,
     defined_names, freeze_outside_body, is_calc_object, mark_stale, names_defined_by, parse, recalc,
 };
-use wordcraft_doc::calc::{CalcRegion, CalcState, CalcTable, GMeans, QuoteSpec, UnitSystem, calc_field_instr, parse_calc_field};
+use wordcraft_doc::calc::{CalcRegion, CalcState, CalcTable, GMeans, QuoteSpec, ResultFormat, UnitSystem, calc_field_instr, parse_calc_field};
 use wordcraft_doc::math::Math;
 use wordcraft_doc::{Block, Document, InlineObject, Paragraph, Pos, StoryRef};
 
@@ -44,7 +44,7 @@ const PASS_STACK: usize = 64 << 20;
 /// `catch_unwind` contain it and report it as before. When no thread can be started (a platform
 /// without threads, or none left), `f` runs here. (`T: Default` only types a case that can't
 /// happen: the thread always finds `f`.)
-fn on_pass_stack<T: Send + Default>(f: impl FnOnce() -> T + Send) -> T {
+pub(super) fn on_pass_stack<T: Send + Default>(f: impl FnOnce() -> T + Send) -> T {
     #[cfg(test)]
     let inject = tests::injecting_panic();
     let mut job = Some(f);
@@ -82,9 +82,16 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         CommandSpec::new("calc.names", "Calculation Names", "Calculation", names).pure(),
         CommandSpec::new("calc.checkName", "Check Calculation Name", "Calculation", check).pure().params(r#"{"name": string, "id"?: n}"#),
+        CommandSpec::new("calc.importReview", "Worksheet Import Review", "References › Calculation", |s, _| {
+            Ok(json!({"importReview": super::file::worksheet_review(&s.doc)}))
+        })
+        .pure()
+        .when(|s| (!s.doc.worksheet_imported).then_some("this document was not imported from a worksheet")),
         CommandSpec::new("calc.recalculate", "Recalculate", "References › Calculation", recalculate),
+        CommandSpec::new("calc.resultFormat", "Result Format", "Calculation", set_result_format)
+            .params(r#"{"id": n, "resultFormat": object or null (inherit document default)}"#),
         CommandSpec::new("calc.settings", "Calculation Options", "References › Calculation", settings)
-            .params(r#"{"system"?: "us|si", "precision"?: n (0–15), "manual"?: bool, "g"?: "gravity|gram", "origin"?: 0|1 (where indexes count from)}"#),
+            .params(r#"{"system"?: "us|si", "precision"?: n (0–15), "manual"?: bool, "g"?: "gravity|gram", "origin"?: 0|1 (where indexes count from), "resultFormat"?: object or null}"#),
         CommandSpec::new("calc.dataTable", "Use as Calculation Data", "Calculation", data_table).params(r#"{"on": bool}"#),
         CommandSpec::new("calc.resolveEdited", "Resolve Edited Calculation", "Calculation", resolve_edited)
             .params(r#"{"id": n, "keep": "source|word"}"#),
@@ -263,6 +270,12 @@ fn edited_notice(edited: usize, tables_edited: usize) -> Option<String> {
 /// name repeats, no layout is made and the message says "elsewhere in the document". The pages
 /// are found here; the evaluation runs on a stack of its own ([`on_pass_stack`]).
 pub(crate) fn recalc_now(s: &mut Session) -> RecalcReport {
+    let report = recalc_calculations(s);
+    super::chart::refresh_plots(&mut s.doc);
+    report
+}
+
+fn recalc_calculations(s: &mut Session) -> RecalcReport {
     if s.view.read_mode || s.view.mode != wordcraft_layout::ViewMode::Print || !repeats_a_name(&s.doc) {
         let doc = &mut s.doc;
         return on_pass_stack(|| recalc(doc, &|_| None));
@@ -501,7 +514,8 @@ fn insert_calculation(s: &mut Session, v: &Value) -> CmdResult {
     // On an empty line it's a display equation, in text an inline one.
     let empty_line = s.doc.para_at(&at).is_none_or(|p| p.text.trim().is_empty());
     let display = display.unwrap_or(empty_line);
-    let region = CalcRegion { id, source, unit: None, precision: None, numbered: false, state: CalcState::Fresh };
+    let region =
+        CalcRegion { result_format: None, worksheet_order: None, id, source, unit: None, precision: None, numbered: false, state: CalcState::Fresh };
     let obj = InlineObject::Equation { linear: String::new(), display, math: Math::default(), calc: Some(Box::new(region)) };
     let end = s.doc.insert_object(&at, obj, &props)?;
     s.sel = Selection::caret(end);
@@ -537,8 +551,16 @@ fn set_source(s: &mut Session, v: &Value) -> CmdResult {
     let id = req_u64(v, "id")?;
     let source = source_param(v)?.to_string();
     let at = find_region(&s.doc, id)?;
+    update_source(s, &at, source, id)?;
+    Ok(json!({"id": id}))
+}
+
+pub(super) fn update_source(s: &mut Session, at: &Pos, source: String, id: u64) -> Result<(), CmdError> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(CmdError::Params(format!("the calculation is longer than {MAX_SOURCE_BYTES} bytes")));
+    }
     check_source_name(&s.doc, &source, Some(id))?;
-    let (para, off) = region_mut(s, &at)?;
+    let (para, off) = region_mut(s, at)?;
     if let Some(InlineObject::Equation { linear, math, calc: Some(c), .. }) = para.object_at_mut(off) {
         // What was typed outside the calculator goes with it: no copy of it can show (stale) in
         // manual mode.
@@ -551,7 +573,7 @@ fn set_source(s: &mut Session, v: &Value) -> CmdResult {
         c.state = CalcState::Fresh;
     }
     para.touch();
-    Ok(json!({"id": id}))
+    Ok(())
 }
 
 /// Inserts a locked `WCCALC` field quoting a variable's value (a region's variable or a data
@@ -666,6 +688,28 @@ fn system_name(sys: UnitSystem) -> &'static str {
 /// from (`origin`, 0 or 1). Back in automatic mode the document recalculates; in manual mode a
 /// change to how results are worked out or shown marks them stale, and switching to manual alone
 /// leaves them current.
+fn result_format_param(v: &Value) -> Result<Option<ResultFormat>, CmdError> {
+    let format: Option<ResultFormat> = serde_json::from_value(v.clone()).map_err(|e| CmdError::Params(e.to_string()))?;
+    if format.is_some_and(|f| [f.decimals, f.exponential_threshold, f.accuracy].into_iter().any(|n| n > 15)) {
+        return Err(CmdError::Params("Result format numbers must be between 0 and 15".into()));
+    }
+    Ok(format)
+}
+
+fn set_result_format(s: &mut Session, v: &Value) -> CmdResult {
+    let id = req_u64(v, "id")?;
+    let value = v.get("resultFormat").ok_or_else(|| CmdError::Params("missing resultFormat".into()))?;
+    let setting = result_format_param(value)?;
+    let at = find_region(&s.doc, id)?;
+    let (para, off) = region_mut(s, &at)?;
+    if let Some(InlineObject::Equation { calc: Some(calc), .. }) = para.object_at_mut(off) {
+        calc.result_format = setting;
+        calc.precision = None;
+    }
+    para.touch();
+    Ok(json!({"id": id, "resultFormat": setting}))
+}
+
 fn settings(s: &mut Session, v: &Value) -> CmdResult {
     let old = s.doc.calc_settings.clone().unwrap_or_default();
     let mut new = old.clone();
@@ -681,6 +725,13 @@ fn settings(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(precision) = precision_param(v)? {
         new.precision = precision;
+    }
+    if let Some(value) = v.get("resultFormat") {
+        new.result_format = result_format_param(value)?;
+    } else if let Some(precision) = precision_param(v)?
+        && let Some(format) = &mut new.result_format
+    {
+        format.decimals = precision;
     }
     match v.get("manual") {
         None | Some(Value::Null) => {}
@@ -709,11 +760,18 @@ fn settings(s: &mut Session, v: &Value) -> CmdResult {
     if has_calc(&s.doc) {
         if !new.manual {
             recalc_now(s);
-        } else if new.system != old.system || new.precision != old.precision || new.g != old.g || new.origin != old.origin {
+        } else if new.system != old.system
+            || new.precision != old.precision
+            || new.result_format != old.result_format
+            || new.g != old.g
+            || new.origin != old.origin
+        {
             mark_stale(&mut s.doc);
         }
     }
-    Ok(json!({"system": system_name(new.system), "precision": new.precision, "manual": new.manual, "g": g_name(new.g), "origin": new.origin}))
+    Ok(
+        json!({"system": system_name(new.system), "precision": new.precision, "manual": new.manual, "g": g_name(new.g), "origin": new.origin, "resultFormat": new.result_format}),
+    )
 }
 
 /// Marks the innermost table at the caret as calculation data (`"on": true`: each column defines

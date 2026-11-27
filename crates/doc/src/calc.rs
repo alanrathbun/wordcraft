@@ -11,6 +11,12 @@ use serde::{Deserialize, Serialize};
 /// result (rewritten by the recalculation pass); `source` is what the user typed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CalcRegion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_format: Option<ResultFormat>,
+    /// Source evaluation order for a worksheet whose regions were rearranged for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worksheet_order: Option<u64>,
+
     /// Stable within the document; names the region in diagnostics and results.
     pub id: u64,
     /// The calculation as written (`σ_max := P / A`).
@@ -97,10 +103,52 @@ pub enum GMeans {
     Gram,
 }
 
+/// Numeric presentation of a result, independent of its calculation and display unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NumberStyle {
+    #[default]
+    General,
+    Decimal,
+    Scientific,
+    Engineering,
+    Fraction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ResultFormat {
+    pub style: NumberStyle,
+    pub decimals: u8,
+    pub trailing_zeros: bool,
+    pub engineering_exponents: bool,
+    pub exponential_threshold: u8,
+    pub e_notation: bool,
+    pub accuracy: u8,
+    pub mixed_numbers: bool,
+}
+
+impl Default for ResultFormat {
+    fn default() -> Self {
+        Self {
+            style: NumberStyle::General,
+            decimals: 3,
+            trailing_zeros: false,
+            engineering_exponents: false,
+            exponential_threshold: 3,
+            e_notation: false,
+            accuracy: 12,
+            mixed_numbers: false,
+        }
+    }
+}
+
 /// Document-wide calculation settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CalcSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_format: Option<ResultFormat>,
     pub system: UnitSystem,
     /// Decimals shown when a region sets none. Consumers clamp it to what they can display.
     pub precision: u8,
@@ -121,7 +169,7 @@ fn is_zero(v: &u8) -> bool {
 
 impl Default for CalcSettings {
     fn default() -> Self {
-        CalcSettings { system: UnitSystem::UsCustomary, precision: 3, manual: false, g: GMeans::Gravity, origin: 0 }
+        CalcSettings { result_format: None, system: UnitSystem::UsCustomary, precision: 3, manual: false, g: GMeans::Gravity, origin: 0 }
     }
 }
 
@@ -154,12 +202,20 @@ pub struct CalcStore {
     /// could be data (and a store without it is still valid).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<StoredTable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plots: Vec<StoredPlot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredPlot {
+    pub id: u64,
+    pub plot: crate::chart::PlotSpec,
 }
 
 impl CalcStore {
     /// Nothing worth saving: no regions, no tables and the default settings.
     pub fn is_empty(&self) -> bool {
-        self.regions.is_empty() && self.tables.is_empty() && self.settings == CalcSettings::default()
+        self.regions.is_empty() && self.tables.is_empty() && self.plots.is_empty() && self.settings == CalcSettings::default()
     }
 }
 
@@ -176,6 +232,12 @@ pub struct StoredTable {
 /// One region of a [`CalcStore`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredRegion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_format: Option<ResultFormat>,
+    /// Source evaluation order for a worksheet whose regions were rearranged for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worksheet_order: Option<u64>,
+
     pub id: u64,
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -271,7 +271,11 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(notice) = super::calc::take_open_notice() {
         s.status = notice;
     }
-    if std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("xmcd")) {
+    let worksheet = std::path::Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xmcd") || ext.eq_ignore_ascii_case("mcdx"));
+    if worksheet {
         s.path = None;
         s.dirty = true;
     } else {
@@ -285,9 +289,54 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     if encrypted {
         s.password = password.map(crate::io::Password::new);
     }
-    Ok(
-        json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
-    )
+    let mut result = json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()});
+    if worksheet {
+        result["importReview"] = json!(worksheet_review(&s.doc));
+    }
+    Ok(result)
+}
+
+pub(super) fn worksheet_review(doc: &Document) -> Vec<Value> {
+    use wordcraft_doc::{InlineObject, Pos, calc::CalcState, para::WorksheetNoteKind};
+    let roots = wordcraft_calc::worksheet_error_roots(doc);
+    let mut entries = Vec::new();
+    for path in doc.para_paths(StoryRef::Body) {
+        let Some(paragraph) = doc.para(StoryRef::Body, &path) else { continue };
+        for note in &paragraph.worksheet_notes {
+            let kind = match note.kind {
+                WorksheetNoteKind::Unsupported => "unsupported",
+                WorksheetNoteKind::SavedSnapshot => "savedSnapshot",
+            };
+            entries.push(json!({"kind": kind, "message": note.message, "pos": Pos::new(StoryRef::Body, path.clone(), note.off)}));
+        }
+        for (off, object) in paragraph.objects_with_offsets() {
+            let InlineObject::Equation { calc: Some(calc), linear, .. } = object else { continue };
+            let pos = Pos::new(StoryRef::Body, path.clone(), off);
+            match &calc.state {
+                CalcState::Error(message) => {
+                    let mut entry = json!({"kind": "calculationError", "id": calc.id, "source": calc.source, "message": message, "pos": pos});
+                    if let Some(root) = roots.get(&calc.id) {
+                        entry["upstreamId"] = json!(root);
+                    }
+                    entries.push(entry);
+                }
+                CalcState::Fresh => {
+                    if let Some(saved) = doc.worksheet_saved_results.get(&calc.id)
+                        && let Some(displayed) = wordcraft_calc::render::displayed_unitless_scalar(linear)
+                    {
+                        entries.push(json!({
+                            "kind": "savedResult", "source": calc.source, "saved": saved,
+                            "displayed": displayed, "pos": pos,
+                        }));
+                    }
+                }
+                CalcState::Stale | CalcState::EditedOutside => {
+                    entries.push(json!({"kind": "calculationUnverified", "source": calc.source, "pos": pos}));
+                }
+            }
+        }
+    }
+    entries
 }
 
 /// A Markdown file's own text as `file.open` finds it: the bytes the caller hands over (base64 in

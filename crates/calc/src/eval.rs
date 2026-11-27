@@ -160,6 +160,26 @@ impl Env {
         Ok(())
     }
 
+    pub(crate) fn display_scale(&self, text: &str) -> Result<Scale, CalcError> {
+        self.check_display_unit(text)?;
+        let text = text.trim();
+        if text == "g_0"
+            && let Some(gravity) = self.constant(text)
+        {
+            return Ok(Scale { dim: gravity.dim, factor: gravity.value, offset: 0.0, text: text.to_owned() });
+        }
+        match parse_unit(text) {
+            Ok(scale) => Ok(scale),
+            Err(error) => match self.data(text) {
+                Some(Data::One(value)) if value.t != Temp::Absolute && value.q.value.is_finite() && value.q.value > 0.0 => {
+                    Ok(Scale { dim: value.q.dim, factor: value.q.value, offset: 0.0, text: text.to_owned() })
+                }
+                Some(_) => Err(CalcError::Syntax(format!("{text} must be a positive scalar scale to use as a display unit"))),
+                None => Err(unit(error)),
+            },
+        }
+    }
+
     /// Number array elements from `origin`: 0 (Mathcad's convention, the default) or 1; anything
     /// else is 0.
     pub fn set_origin(&mut self, origin: u8) {
@@ -259,6 +279,36 @@ pub fn eval_expr(env: &Env, e: &Expr) -> Result<Value, CalcError> {
     let pass = Pass::new(u64::MAX);
     // Defensive (see `run_stmt_in`).
     eval_data(env, e, &pass).and_then(|d| d.strict(env.origin)).map(|d| d.value())
+}
+
+pub(crate) fn sample_plot(env: &mut Env, plot: &wordcraft_doc::chart::PlotSpec, pass: &Pass) -> Result<Vec<(f64, f64)>, CalcError> {
+    let invalid = || CalcError::Syntax("A plot needs a variable, a numeric expression, and a numeric range or vector".into());
+    if plot.expression.len() > 4096 || plot.range.len() > 4096 || plot.variable.len() > 80 {
+        return Err(invalid());
+    }
+    if !matches!(crate::parse(&format!("{} =", plot.variable)), Ok(Stmt::Eval { expr: Expr::Name(name), .. }) if name == plot.variable) {
+        return Err(invalid());
+    }
+    check_name(&plot.variable)?;
+    let Stmt::Define { body: range, .. } = crate::parse(&format!("plotRange := {}", plot.range))? else { return Err(invalid()) };
+    let Stmt::Eval { expr, .. } = crate::parse(&format!("{} =", plot.expression))? else { return Err(invalid()) };
+    let data = match &range {
+        Expr::Range { first, second, last } => self::range(&Cx::new(env, pass), &Frame::GLOBAL, first, second.as_deref(), last, 0)?,
+        _ => eval_data(env, &range, pass)?,
+    };
+    let Data::Grid(points) = data else { return Err(invalid()) };
+    if points.rows != 1 && points.cols != 1 || !(2..=wordcraft_doc::chart::MAX_POINTS).contains(&points.items.len()) {
+        return Err(CalcError::Syntax("Use a vector or range of 2 to 4000 points".into()));
+    }
+    points
+        .items
+        .iter()
+        .map(|point| {
+            env.define_var(&plot.variable, point.q);
+            let Data::One(y) = eval_data(env, &expr, pass)? else { return Err(invalid()) };
+            Ok((point.q.value, y.q.value))
+        })
+        .collect()
 }
 
 /// The work a whole recalculation may do, shared by every statement it runs.
@@ -388,9 +438,12 @@ fn split_column(names: &[String], v: &Data) -> Result<Vec<Data>, CalcError> {
     let (rows, cols) = v.shape().unwrap_or((1, 1));
     match v {
         Data::Grid(g) if cols == 1 && rows == names.len() => Ok(g.items.iter().map(|x| Data::One(*x)).collect()),
+        Data::MixedGrid(g) if cols == 1 && rows == names.len() => Ok(g.items.iter().cloned().map(array::Cell::data).collect()),
         Data::TextGrid(g) if cols == 1 && rows == names.len() => Ok(g.items.iter().map(|t| Data::Text(t.clone())).collect()),
-        Data::Grid(_) | Data::TextGrid(_) if cols == 1 => Err(wrong(format!("has {rows}"))),
-        Data::Grid(_) | Data::TextGrid(_) => Err(wrong(format!("is {rows} {} × {cols} {}", plural(rows, "row"), plural(cols, "column")))),
+        Data::Grid(_) | Data::TextGrid(_) | Data::MixedGrid(_) if cols == 1 => Err(wrong(format!("has {rows}"))),
+        Data::Grid(_) | Data::TextGrid(_) | Data::MixedGrid(_) => {
+            Err(wrong(format!("is {rows} {} × {cols} {}", plural(rows, "row"), plural(cols, "column"))))
+        }
         Data::One(_) | Data::Text(_) => Err(wrong("is one value".to_string())),
     }
 }
@@ -451,36 +504,27 @@ fn check_show(env: &Env, show: &Show, v: &Data) -> Result<(), CalcError> {
     }
 }
 
-/// Whether `v` can be shown in the unit `text` ([`check_unit_for`]); for a grid, every element,
-/// the first that can't named in the error. Text has no unit, and a failed element is its error.
+/// Whether `v` can be shown in the unit `text`; for a grid, check every element and name
+/// the first that cannot be shown. Text has no unit, and a failed element is its error.
 pub(crate) fn check_display(env: &Env, text: &str, v: &Data) -> Result<(), CalcError> {
     if let Some(e) = v.failure(env.origin) {
         return Err(e);
     }
     no_text(&[v], "with a unit")?;
-    env.check_display_unit(text)?;
+    let scale = env.display_scale(text)?;
     match v {
-        Data::One(v) => check_unit_for(*v, text),
-        Data::Grid(g) => {
-            let scale = parse_unit(text).map_err(unit)?;
-            g.items
-                .iter()
-                .enumerate()
-                .try_for_each(|(k, v)| fits(*v, &scale, text).map_err(|e| array::element_error(g.rows, g.cols, k, env.origin, e)))
-        }
+        Data::One(v) => fits(*v, &scale, text),
+        Data::Grid(g) => g
+            .items
+            .iter()
+            .enumerate()
+            .try_for_each(|(k, v)| fits(*v, &scale, text).map_err(|e| array::element_error(g.rows, g.cols, k, env.origin, e))),
         // Refused above.
-        Data::Text(_) | Data::TextGrid(_) => no_text(&[v], "with a unit"),
+        Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_) => no_text(&[v], "with a unit"),
     }
 }
 
-/// Whether `v` can be shown in the unit `text`: one of its dimension and, for an offset scale
-/// (`°C`, `°F`), an absolute temperature ([`Temp`]).
-pub(crate) fn check_unit_for(v: Val, text: &str) -> Result<(), CalcError> {
-    let scale = parse_unit(text).map_err(unit)?;
-    fits(v, &scale, text)
-}
-
-/// [`check_unit_for`] with the unit `text` already parsed as `scale`.
+/// Check the dimension and require absolute temperatures for offset scales.
 fn fits(v: Val, scale: &Scale, text: &str) -> Result<(), CalcError> {
     if !v.q.dim.same_ignoring_angle(scale.dim) {
         return Err(CalcError::Unit(UnitError::Mismatch { left: v.q.dim, right: scale.dim }));
@@ -531,9 +575,12 @@ fn leniently<T>(cx: &Cx<'_>, f: impl FnOnce() -> Result<T, CalcError>) -> Result
 }
 
 /// The parameters in scope, and how many user functions deep we are.
+mod legacy_program;
+
 pub(crate) struct Frame<'a> {
     names: &'a [String],
     values: &'a [Data],
+    locals: &'a [(String, Data)],
     calls: usize,
     /// The scope this one is inside: a sum's index sees the parameters, and the indexes of the sums
     /// around it. A function's body has none, and sees only its own parameters.
@@ -541,13 +588,13 @@ pub(crate) struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    const GLOBAL: Frame<'static> = Frame { names: &[], values: &[], calls: 0, parent: None };
+    const GLOBAL: Frame<'static> = Frame { locals: &[], names: &[], values: &[], calls: 0, parent: None };
 
     /// The value of a parameter or index in scope. The scopes nest no deeper than the sums inside
     /// one another, which the parser bounds.
     fn param(&self, name: &str) -> Option<&Data> {
         let own = self.names.iter().position(|n| n == name).and_then(|i| self.values.get(i));
-        own.or_else(|| self.parent.and_then(|p| p.param(name)))
+        self.locals.iter().find(|(key, _)| key == name).map(|(_, value)| value).or(own).or_else(|| self.parent.and_then(|p| p.param(name)))
     }
 }
 
@@ -667,7 +714,7 @@ fn guess(cx: &Cx<'_>, fr: &Frame<'_>, name: &str) -> Result<Val, CalcError> {
     if let Some(d) = fr.param(name) {
         return match d {
             Data::One(v) => Ok(*v),
-            Data::Grid(_) | Data::TextGrid(_) => Err(vector_in_solve()),
+            Data::Grid(_) | Data::TextGrid(_) | Data::MixedGrid(_) => Err(vector_in_solve()),
             Data::Text(_) => Err(CalcError::Syntax(format!("{name}'s starting value must be one number"))),
         };
     }
@@ -718,7 +765,7 @@ fn solve_block(
     let mut sides = |x: &[f64]| -> Result<Vec<(f64, f64)>, CalcError> {
         cx.pass.charge(1)?;
         let trial: Vec<Data> = x.iter().zip(&guesses).map(|(&v, g)| Data::One(Val { q: Quantity::new(v, g.q.dim), t: g.t })).collect();
-        let scope = Frame { names: unknowns, values: &trial, calls: fr.calls, parent: Some(fr) };
+        let scope = Frame { locals: &[], names: unknowns, values: &trial, calls: fr.calls, parent: Some(fr) };
         let first = std::mem::replace(&mut at_guess, false);
         match equation_sides(cx, &scope, equations, depth) {
             Err(e @ (CalcError::TooMuchWork | CalcError::TooComplex)) => Err(e),
@@ -771,7 +818,7 @@ fn equation_sides(cx: &Cx<'_>, fr: &Frame<'_>, equations: &[(&Expr, Option<&Expr
 fn equation_side(cx: &Cx<'_>, fr: &Frame<'_>, side: &Expr, depth: usize) -> Result<Val, CalcError> {
     match eval(cx, fr, side, depth + 1)? {
         Data::One(v) => Ok(v),
-        d @ (Data::Text(_) | Data::TextGrid(_)) => Err(text_use(d.text().unwrap_or_default(), "in an equation")),
+        d @ (Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_)) => Err(text_use(d.text().unwrap_or_default(), "in an equation")),
         Data::Grid(_) => Err(vector_in_solve()),
     }
 }
@@ -811,6 +858,7 @@ fn solve_each(
         .map(|v| match v {
             Data::Grid(g) => array::Failures::of(Some(g)),
             Data::TextGrid(g) => array::Failures::of(Some(g)),
+            Data::MixedGrid(g) => array::Failures::of(Some(g)),
             Data::One(_) | Data::Text(_) => array::Failures::of::<Val>(None),
         })
         .collect();
@@ -822,7 +870,7 @@ fn solve_each(
         let solved = match broken {
             Some(e) => Err(e),
             None => values.iter().map(|v| element_of(cx, v, k)).collect::<Result<Vec<Data>, _>>().and_then(|bound| {
-                let inner = Frame { names: params, values: &bound, calls: fr.calls + 1, parent: None };
+                let inner = Frame { locals: &[], names: params, values: &bound, calls: fr.calls + 1, parent: None };
                 match eval(cx, &inner, body, depth + 1)? {
                     Data::One(v) => Ok(v),
                     _ => Err(CalcError::Syntax("a Find with several unknowns takes single values".to_string())),
@@ -861,6 +909,11 @@ fn element_of(cx: &Cx<'_>, v: &Data, k: usize) -> Result<Data, CalcError> {
             cx.pass.charge(array::text_steps(text))?;
             Ok(Data::Text(text.clone()))
         }
+        Data::MixedGrid(g) => {
+            let cell = g.items.get(k).ok_or_else(missing)?;
+            cx.pass.charge(cell.copy_work())?;
+            Ok(cell.clone().data())
+        }
         Data::One(_) | Data::Text(_) => copy(cx, v),
     }
 }
@@ -893,7 +946,9 @@ fn matrix(cx: &Cx<'_>, fr: &Frame<'_>, rows: usize, cols: usize, items: &[Expr],
             Data::Text(s) if numbers.is_empty() => texts.push(s),
             Data::One(_) => return Err(array::mixed(rows, cols, 0, k, o)),
             Data::Text(_) => return Err(array::mixed(rows, cols, k, 0, o)),
-            Data::Grid(_) | Data::TextGrid(_) => return Err(CalcError::Syntax("a matrix element can't be a vector".to_string())),
+            Data::Grid(_) | Data::TextGrid(_) | Data::MixedGrid(_) => {
+                return Err(CalcError::Syntax("a matrix element can't be a vector".to_string()));
+            }
         }
     }
     if texts.is_empty() { Grid::new(rows, cols, numbers).map(Data::Grid) } else { Grid::new(rows, cols, texts).map(Data::TextGrid) }
@@ -918,6 +973,11 @@ fn index(cx: &Cx<'_>, fr: &Frame<'_>, name: &str, at: &[Expr], depth: usize) -> 
             let text = element(g, name, cx.env.origin, idx)?;
             cx.pass.charge(array::text_steps(&text))?;
             Ok(Data::Text(text))
+        }
+        Data::MixedGrid(g) => {
+            let cell = element(g, name, cx.env.origin, idx)?;
+            cx.pass.charge(cell.copy_work())?;
+            Ok(cell.data())
         }
         Data::One(_) | Data::Text(_) => Err(not_a_vector(name)),
     }
@@ -977,6 +1037,7 @@ pub(crate) fn check_element(data: &Data, name: &str, origin: u8, at: (u32, Optio
     match data {
         Data::Grid(g) => element(g, name, origin, at).map(|_| ()),
         Data::TextGrid(g) => element(g, name, origin, at).map(|_| ()),
+        Data::MixedGrid(g) => element(g, name, origin, at).map(|_| ()),
         Data::One(_) | Data::Text(_) => Err(not_a_vector(name)),
     }
 }
@@ -1079,7 +1140,7 @@ fn compare_chain(cx: &Cx<'_>, fr: &Frame<'_>, first: &Expr, rest: &[(Cmp, Expr)]
             // None so far, or true: the chain is this link.
             Some(Data::One(_)) | None => link(&prev)?,
             // A comparison gives numbers.
-            Some(Data::Text(_) | Data::TextGrid(_)) => return Err(CalcError::NotCondition),
+            Some(Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_)) => return Err(CalcError::NotCondition),
         };
         holds = Some(all);
         prev = next;
@@ -1169,7 +1230,7 @@ fn compare_texts(cx: &Cx<'_>, x: &Data, cmp: Cmp, y: &Data) -> Result<Data, Calc
 fn text_grid(d: &Data) -> Option<&Grid<String>> {
     match d {
         Data::TextGrid(g) => Some(g),
-        Data::One(_) | Data::Grid(_) | Data::Text(_) => None,
+        Data::One(_) | Data::Grid(_) | Data::Text(_) | Data::MixedGrid(_) => None,
     }
 }
 
@@ -1178,7 +1239,7 @@ fn texts_of(d: &Data) -> &[String] {
     match d {
         Data::Text(s) => std::slice::from_ref(s),
         Data::TextGrid(g) => &g.items,
-        Data::One(_) | Data::Grid(_) => &[],
+        Data::One(_) | Data::Grid(_) | Data::MixedGrid(_) => &[],
     }
 }
 
@@ -1194,7 +1255,7 @@ fn logic_op(cx: &Cx<'_>, fr: &Frame<'_>, logic: Logic, a: &Expr, b: &Expr, depth
     match &left {
         Data::One(v) if (v.q.value != 0.0) == decides => return Ok(left),
         Data::Grid(g) => return logic_per_element(cx, fr, decides, g, b, depth),
-        Data::One(_) | Data::Text(_) | Data::TextGrid(_) => {}
+        Data::One(_) | Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_) => {}
     }
     let y = eval(cx, fr, b, depth + 1)?;
     let right = truth(cx, &y)?;
@@ -1281,7 +1342,7 @@ fn piecewise(cx: &Cx<'_>, fr: &Frame<'_>, cases: &[(&Expr, &Expr)], otherwise: O
             Data::One(_) => {}
             Data::Grid(g) => return per_element(cx, fr, cases, i, &g, otherwise, depth),
             // `truth` refuses text.
-            Data::Text(_) | Data::TextGrid(_) => return Err(CalcError::NotCondition),
+            Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_) => return Err(CalcError::NotCondition),
         }
     }
     match otherwise {
@@ -1333,7 +1394,7 @@ fn per_element(
             Data::One(_) => {}
             Data::Grid(g) => decide(&mut slots, &mut open, j, &g),
             // `truth` refuses text.
-            Data::Text(_) | Data::TextGrid(_) => return Err(CalcError::NotCondition),
+            Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_) => return Err(CalcError::NotCondition),
         }
     }
     if open > 0 {
@@ -1437,6 +1498,12 @@ fn take(cx: &Cx<'_>, v: &Data, ks: impl IntoIterator<Item = usize>, slots: &mut 
                     None => missing(),
                 },
             },
+            Data::MixedGrid(g) => match g.items.get(k) {
+                Some(array::Cell::Number(value)) => Slot::Num(*value),
+                Some(array::Cell::Text(value)) => text(value)?,
+                Some(array::Cell::Nested(_)) => return Err(CalcError::Syntax("a conditional needs scalar matrix cells".into())),
+                None => missing(),
+            },
         };
         if let Some(s) = slots.get_mut(k) {
             *s = slot;
@@ -1509,7 +1576,7 @@ enum Elements {
 fn grid_of(d: &Data) -> Option<&Grid> {
     match d {
         Data::Grid(g) => Some(g),
-        Data::One(_) | Data::Text(_) | Data::TextGrid(_) => None,
+        Data::One(_) | Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_) => None,
     }
 }
 
@@ -1537,7 +1604,7 @@ fn case_vars<'a>(env: &'a Env, fr: &'a Frame<'_>, cases: &[(&'a Expr, &'a Expr)]
                 let Some(d) = fr.param(n).or_else(|| env.data(n)) else { continue };
                 let shown = match d {
                     Data::One(_) | Data::Text(_) => true,
-                    Data::Grid(_) | Data::TextGrid(_) => shape.is_some() && d.shape() == shape,
+                    Data::Grid(_) | Data::TextGrid(_) | Data::MixedGrid(_) => shape.is_some() && d.shape() == shape,
                 };
                 if shown {
                     out.push((n.as_str(), d));
@@ -1590,7 +1657,7 @@ fn no_case(cx: &Cx<'_>, vars: &[(&str, &Data)], at: Option<usize>) -> CalcError 
                 (Data::Text(t), _) => format!("\"{}\"", cut_text(t)),
                 (Data::Grid(g), Some(k)) if !failed_at(&g.failed, k) => shown_value(cx, *g.items.get(k)?),
                 (Data::TextGrid(g), Some(k)) if !failed_at(&g.failed, k) => format!("\"{}\"", cut_text(g.items.get(k)?)),
-                (Data::Grid(_) | Data::TextGrid(_), _) => return None,
+                (Data::Grid(_) | Data::TextGrid(_) | Data::MixedGrid(_), _) => return None,
             };
             Some(format!("{name} = {shown}"))
         })
@@ -1648,7 +1715,7 @@ fn range_ends(
     let end = |e: &Expr| match eval(cx, fr, e, depth + 1)? {
         Data::One(v) => Ok(v),
         Data::Grid(_) => Err(CalcError::Syntax("a range's values are single values, like 0..5".to_string())),
-        d @ (Data::Text(_) | Data::TextGrid(_)) => Err(text_use(d.text().unwrap_or_default(), "in a range")),
+        d @ (Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_)) => Err(text_use(d.text().unwrap_or_default(), "in a range")),
     };
     let a = end(first)?;
     let b = second.map(end).transpose()?;
@@ -1743,7 +1810,7 @@ fn sum(cx: &Cx<'_>, fr: &Frame<'_>, index: &str, ends: (&Expr, Option<&Expr>, &E
     let mut total: Option<Data> = None;
     for v in &values.items {
         let bound = [Data::One(*v)];
-        let frame = Frame { names: &names, values: &bound, calls: fr.calls, parent: Some(fr) };
+        let frame = Frame { locals: &[], names: &names, values: &bound, calls: fr.calls, parent: Some(fr) };
         let term = eval(cx, &frame, body, depth + 1)?;
         no_text(&[&term], "in a sum")?;
         total = Some(match total {
@@ -1818,10 +1885,10 @@ fn indexed(env: &Env, name: &str, i: &str, body: &Expr, pass: &Pass) -> Result<D
     let mut values: Vec<Option<Data>> = vec![None; size];
     for (&k, v) in places.iter().zip(&g.items) {
         let bound = [Data::One(*v)];
-        let frame = Frame { names: &names, values: &bound, calls: 0, parent: None };
+        let frame = Frame { locals: &[], names: &names, values: &bound, calls: 0, parent: None };
         let value = match eval_lenient(&cx, &frame, body, 0).map_err(|e| array::element_error(size, 1, k, o, e))? {
             value @ (Data::One(_) | Data::Text(_)) => value,
-            Data::Grid(_) | Data::TextGrid(_) => {
+            Data::Grid(_) | Data::TextGrid(_) | Data::MixedGrid(_) => {
                 return Err(CalcError::Syntax(format!("{name}[{i}] is one element — its right side can't be a vector")));
             }
         };
@@ -1848,7 +1915,7 @@ fn collect_elements(values: Vec<Data>, origin: u8) -> Result<Data, CalcError> {
             Data::Text(s) if numbers.is_empty() => texts.push(s),
             Data::One(_) => return Err(array::mixed(rows, 1, 0, k, origin)),
             Data::Text(_) => return Err(array::mixed(rows, 1, k, 0, origin)),
-            Data::Grid(_) | Data::TextGrid(_) => return Err(CalcError::Syntax("an element is a single value".to_string())),
+            Data::Grid(_) | Data::TextGrid(_) | Data::MixedGrid(_) => return Err(CalcError::Syntax("an element is a single value".to_string())),
         }
     }
     if texts.is_empty() { Grid::new(rows, 1, numbers).map(Data::Grid) } else { Grid::new(rows, 1, texts).map(Data::TextGrid) }
@@ -2012,6 +2079,57 @@ fn copy(cx: &Cx<'_>, v: &Data) -> Result<Data, CalcError> {
 // Not inlined, so the recursive `eval` frame stays small (its depth is bounded by `MAX_EVAL_DEPTH`).
 #[inline(never)]
 fn call(cx: &Cx<'_>, fr: &Frame<'_>, name: &str, args: &[Expr], depth: usize) -> Result<Data, CalcError> {
+    match name {
+        "worksheetAdd" | "worksheetSubtract" => {
+            let [left, right] = args else { return Err(CalcError::Arity(name.to_owned(), 2)) };
+            let left = eval(cx, fr, left, depth + 1)?;
+            let right = eval(cx, fr, right, depth + 1)?;
+            let op = if name == "worksheetAdd" { Op::Add } else { Op::Sub };
+            return pair(cx, &left, &right, |mut a, mut b| {
+                if a.q.dim == Dim::ONE && a.q.value == 0.0 && b.q.dim != Dim::TEMPERATURE {
+                    a.q.dim = b.q.dim;
+                }
+                if b.q.dim == Dim::ONE && b.q.value == 0.0 && a.q.dim != Dim::TEMPERATURE {
+                    b.q.dim = a.q.dim;
+                }
+                apply(op, a.q, b.q).map(|q| Val { q, t: sum_temp(op, a.t, b.t) })
+            });
+        }
+        "worksheetTemperature" => {
+            let [magnitude, Expr::Text(unit)] = args else {
+                return Err(CalcError::Arity(name.to_owned(), 2));
+            };
+            let scale = parse_unit(unit).map_err(funcs::unit)?;
+            if scale.dim != Dim::TEMPERATURE || scale.offset == 0.0 {
+                return Err(CalcError::Unit(UnitError::AffineTemperature));
+            }
+            let magnitude = eval(cx, fr, magnitude, depth + 1)?;
+            return each(cx, &magnitude, |v| {
+                if v.q.dim != Dim::ONE {
+                    return Err(CalcError::Unit(UnitError::NotDimensionless(v.q.dim)));
+                }
+                from_scale(v.q.value, &scale).map(|q| Val { q, t: Temp::Absolute })
+            });
+        }
+        "worksheetTemperatureDifference" => {
+            let [left, right] = args else { return Err(CalcError::Arity(name.to_owned(), 2)) };
+            let left = eval(cx, fr, left, depth + 1)?;
+            let right = eval(cx, fr, right, depth + 1)?;
+            return pair(cx, &left, &right, |a, b| {
+                if a.t != Temp::Absolute || b.t != Temp::Absolute {
+                    return Err(CalcError::Unit(UnitError::AffineTemperature));
+                }
+                apply(Op::Sub, a.q, b.q).map(Val::plain)
+            });
+        }
+        _ => {}
+    }
+    if name == "worksheetProgram" {
+        return legacy_program::run(cx, fr, args, depth);
+    }
+    if let Some(result) = legacy_program::expression(cx, fr, name, args, depth) {
+        return result;
+    }
     // `if(c, a, b)` is the piecewise `a if c, b otherwise`: only the branch picked is evaluated.
     if name == "if" {
         let [condition, then, otherwise] = args else {
@@ -2114,7 +2232,7 @@ fn first(d: &Data) -> Option<Val> {
     match d {
         Data::One(v) => Some(*v),
         Data::Grid(g) => g.items.first().copied(),
-        Data::Text(_) | Data::TextGrid(_) => None,
+        Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_) => None,
     }
 }
 
@@ -2139,7 +2257,7 @@ fn call_user(cx: &Cx<'_>, fr: &Frame<'_>, name: &str, params: &[String], body: &
         return Err(CalcError::TooComplex);
     }
     let values = eval_args(cx, fr, args, depth)?;
-    let inner = Frame { names: params, values: &values, calls: fr.calls + 1, parent: None };
+    let inner = Frame { locals: &[], names: params, values: &values, calls: fr.calls + 1, parent: None };
     let whole = eval(cx, &inner, body, depth + 1);
     // A solve called with a vector is first tried with the arguments whole (an equation may take a
     // vector as a vector: `sum(c)`, `c[1]`); only when a vector stands where a single number must

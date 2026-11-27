@@ -697,27 +697,120 @@ math that reads correctly in Word, and reopen live in WordCraft. A text column's
 ordinary Word table; if one is edited in Word, the new values are used and the status bar says so,
 as for other calculation data.
 
+## Function plots
+
+Choose **Insert › Symbols › Function Plot** and enter the independent variable,
+an expression such as `gain*x^2`, and a range such as `0, 0.1..10` or the name
+of a numeric vector. The expression can use other live calculations and
+functions in the document. Select the plot and choose **Chart Design › Edit
+Function Plot** to change its sources. WordCraft saves the sources in DOCX.
+
+## Formatting calculation results
+
+In **References › Calculation › Options**, turn on **Customize the default
+result format** to choose General, Decimal, Scientific, Engineering, or
+Fraction for calculations in the document. To override that setting, right-click
+a calculation and choose **Result Format**. Choose **Use document defaults**
+to remove the override. WordCraft applies the number format after converting
+to the selected display unit.
+
+The worksheet importer preserves explicit number formats as overrides and
+reads a worksheet default when the file supplies one. Both are kept when
+saved as an editable DOCX.
+
 ## Importing a Mathcad worksheet
 
-Open a Mathcad 14 or 15 `.xmcd` file with **File › Open**. WordCraft creates an
-unsaved document. Save it as `.docx` to keep the editable calculations. You can
-also run `wordcraft-cli convert worksheet.xmcd worksheet.docx`.
+Open a Mathcad 14 or 15 `.xmcd` file or a Mathcad Prime `.mcdx` file with
+**File › Open**. WordCraft creates an unsaved document. Save it as `.docx` to
+keep the editable calculations. You can also run
+`wordcraft-cli convert worksheet.mcdx worksheet.docx`.
 
-The importer lays out text and calculations in reading order and recalculates
-them in WordCraft. It reads definitions, evaluations, functions, units, matrices,
-ranges, and supported `Given`/`Find` blocks. Repeated definitions get distinct
+The importer groups horizontally aligned regions into borderless tables with
+as many columns as the row needs. Cells can span grid columns, and text keeps
+its paragraph alignment and indents. Standalone regions remain paragraphs.
+WordCraft recalculates the imported equations. It reads definitions, evaluations, functions, units, matrices,
+ranges, and supported `Given`/`Find` blocks. Legacy global definitions (`~`)
+become ordinary live definitions. Repeated definitions get distinct
 names, such as `T_4b`, and later references use the new name. The original worksheet
 is left alone.
 
+The **Worksheet Appendix** gathers content from collapsed areas and from beyond
+the right margin of worksheets set to print one page wide. It remains visible
+and editable, and its formulas still evaluate in their original worksheet
+order. The appendix starts on a new page. In **File › Print**, use a custom
+page range ending before the appendix to print just the report.
+
+The **Worksheet Import Review** opens after import. Select an entry to jump to
+the document location for an unsupported region, calculation error, or saved
+snapshot. While the import is open, use **References › Calculation › Worksheet
+Import Review** to reopen it. An error with a single identified upstream cause can be expanded
+under that cause. When the worksheet supplies a comparable unitless number,
+the review shows the saved value beside the recalculated value at its display
+precision.
+The review does not validate units, arrays, or results absent from the source
+file. Automation callers receive the entries as `importReview` in the
+`file.open` result, with a document position for each entry.
+
+When a legacy symbolic derivation or output-only component has a saved
+picture, WordCraft can show that picture and identify it in Import Review.
+Embedded metafile diagrams remain vector pictures. A saved picture keeps the
+source worksheet's appearance, and its contents stay fixed when calculations
+change.
+
+A result can use a worksheet-defined scale as its display unit. For example, a
+positive scalar definition of `inWG` with pressure units lets you write
+`pressure = ? inWG`. WordCraft uses the value defined in the worksheet.
+
 Periods in imported names become underscores, so `P_100.gage` becomes
-`P_100_gage`. Adjacent separators are combined, and a suffix keeps names
+`P_100_gage`. Adjacent and trailing separators are normalized, and a suffix keeps names
 distinct if they would otherwise become identical.
+
+Legacy `lb` is imported as pound-mass (`lbm`), and the display unit `g` maps
+to standard gravity (`g_0`). Offset temperature literals can be imported as
+interpolation vectors, and subtracting two absolute literals produces a
+temperature difference. In imported `min` and `max` calls with a literal zero,
+zero can take the dimension of the other values. Incompatible nonzero values
+still produce a unit error.
+
+Legacy `/FIF(length)` imports as `feetInches(length)`. It produces text such as
+`6' 4"`, rounded to the nearest sixteenth of an inch. Use the original length
+in formulas that need to keep calculating with units.
+
+Mathcad's vectorize marker is removed for supported element-wise arithmetic.
+Vectorized expressions that call functions such as `mean` are marked unsupported.
 
 Review the imported results against Mathcad before using them. WordCraft uses
 its own calculation and array rules, including element-wise multiplication
-for arrays. Unsupported regions such as programs,
-plots, and Excel components are marked in the document. Page layout, rich text
-formatting, and cached Mathcad results are not carried over.
+for arrays. The legacy importer handles function programs with local assignments,
+indexed writes, conditional branches, bounded `for` loops, `break`, and `return`,
+including nested coefficient vectors. Fixed matrix-cell assignments are kept in
+worksheet order. Mixed-number dimensions and percentages are preserved, and
+supported definitions embedded in text remain live. Unsupported programs, plots,
+and Excel components are marked in the document. The import reflows the layout
+and uses WordCraft's own results.
+Prime imports include worksheet text with basic font styling, explicit page
+breaks, and packaged PNG pictures. Prime arrays, solve blocks, and simple
+conditional expressions use WordCraft's calculation engine. Prime headers and
+footers are omitted, and complex programs and custom unit systems may require
+manual conversion.
+
+Legacy spreadsheet components can supply an import snapshot when the
+worksheet contains an unambiguous saved matrix evaluation of the component's
+output. The importer labels the recovered values. Mixed text-and-number
+component matrices become document tables with a calculation binding when
+their data fits the calculation limits. Their original cell types are
+preserved, including text that resembles a number. Imported matrix column
+selection and vertical lookup can use those bindings. The binding is a snapshot
+stored with the calculation, so it survives saving as DOCX. Editing the displayed
+table does not update the snapshot. When opening a
+legacy worksheet from disk, WordCraft can resolve supported Excel `.xls` input
+links from the worksheet's folder. If a coefficient sheet repeats its titled
+block in a transposed copy, WordCraft can use the complete numeric copy when
+the first block has no readable values. Relative links keep their directory structure.
+An old absolute link such as `X:\WRC 537 Tables\C3.xls` is looked up as
+`WRC 537 Tables/C3.xls` beside the worksheet. The importer reads a workbook with
+one populated sheet and no explicit range selector in the link. Reopen the
+original worksheet to read updated workbook values.
 
 ## Solving
 
@@ -731,8 +824,9 @@ solve block maps over line for line.
 A block is three kinds of calculation, one under the other:
 
 1. `Given`, alone in its calculation.
-2. The equations, each written `left == right` (`==` is shown as the bold `=`).
-3. A calculation that ends the block with `Find(…)`.
+2. Optional starting values for the unknowns, such as `f := 0.02`. Starting values can also go above `Given`.
+3. The equations, each written `left == right` (`==` is shown as the bold `=`).
+4. A calculation that ends the block with `Find(…)`.
 
 The Colebrook friction factor in a pipe, solved for `f`:
 
@@ -914,7 +1008,7 @@ figure of Mathcad's, so 207.6 ft passes against 207.61 ft and 208.2 ft fails.
 
 | Message | What it means |
 | --- | --- |
-| only equations (a == b) can go between Given and Find | A calculation in the block that isn't an equation. It shows on that calculation, once the block closes. |
+| a Given block accepts only starting values for its unknowns followed by equations | A calculation inside the block is neither an equation nor a starting value for a listed unknown before the equations. It shows on that calculation once the block closes. |
 | an equation needs a Given above it | An `==` calculation with no open block above it. |
 | this Given has no Find or Minerr below it to end its block | A `Given` that nothing ends, before the end of the document or the next `Given`. It shows on the `Given` alone: other calculations below it work as usual, and its equations show nothing. A second `Given` starts a block of its own. |
 | a Given block needs at least one equation | `Given` followed straight by `Find`. |

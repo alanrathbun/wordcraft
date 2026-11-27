@@ -272,7 +272,11 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     });
     row.group(RibbonGroup::new("Symbols", crate::tl!("Symbols"), IconId::new("symbol").into()), |ui| {
         crate::equation_tab::insert_button(ui, app);
-        for (key, label, id) in [("formula", "Calculation", "insert.calculation"), ("mergeField", "Calculated Value", "insert.calcValue")] {
+        for (key, label, id) in [
+            ("formula", "Calculation", "insert.calculation"),
+            ("mergeField", "Calculated Value", "insert.calcValue"),
+            ("chart", "Function Plot", "insert.functionPlot"),
+        ] {
             IconButton::command(IconSpec::from(crate::icons::id(key)), CommandRef::with_params(id, json!({})))
                 .label(crate::tl!(label))
                 .tooltip(crate::tl!(label))

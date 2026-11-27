@@ -81,6 +81,8 @@ impl Document {
             fit_state: None,
             calc_settings: None,
             calc_store: None,
+            worksheet_saved_results: Default::default(),
+            worksheet_imported: false,
         }
     }
 
@@ -162,6 +164,8 @@ impl Document {
             fit_state: _,
             calc_settings,
             calc_store: _,
+            worksheet_saved_results: _,
+            worksheet_imported: _,
         } = self;
         let Document {
             body: other_body,
@@ -186,6 +190,8 @@ impl Document {
             fit_state: _,
             calc_settings: other_calc_settings,
             calc_store: _,
+            worksheet_saved_results: _,
+            worksheet_imported: _,
         } = other;
         same_blocks(body, other_body)
             && same_parts(parts, other_parts)

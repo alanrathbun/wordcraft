@@ -18,18 +18,20 @@ mod ast;
 pub mod docx;
 mod eval;
 mod funcs;
+mod number_format;
 mod parse;
 mod recalc;
 pub mod render;
 mod solve;
 mod tables;
+pub mod worksheet_data;
 
 pub use ast::{Cmp, Expr, Logic, Op, Show, SolveKind, Stmt, defined_name, defined_names as names_defined_by, free_names};
 pub use eval::{Env, check_name, eval_expr, run_stmt};
-pub use parse::parse;
+pub use parse::{identifier_ranges, parse};
 pub use recalc::{
     NOT_CALCULATED_HERE, RecalcReport, body_regions, calc_unchanged, check_new_name, check_quote_index, check_quote_unit, data_tables,
-    defined_columns, defined_names, freeze_outside_body, is_calc_object, mark_stale, recalc,
+    defined_columns, defined_names, freeze_outside_body, is_calc_object, mark_stale, recalc, sample_plots, worksheet_error_roots,
 };
 
 /// What a calculation evaluates to: one value, or a grid of values (a vector or matrix), of
@@ -58,6 +60,16 @@ pub enum Value {
         /// The `rows · cols` elements, row-major.
         items: Vec<String>,
     },
+    /// A grid of imported numbers and text, in row order.
+    MixedGrid { rows: usize, cols: usize, items: Vec<CellValue> },
+}
+
+/// A cell in a mixed grid.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CellValue {
+    Number(craft_units::Quantity),
+    Text(String),
+    Nested(Box<Value>),
 }
 
 /// An error from parsing or evaluating a calculation. The message is shown to the author next to

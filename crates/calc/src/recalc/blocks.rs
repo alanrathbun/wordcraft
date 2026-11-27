@@ -1,4 +1,4 @@
-//! Solve blocks in a document: a `Given` region, the equation regions below it, and the region
+//! Solve blocks in a document: a `Given` region, optional guesses, equations, and the region
 //! that ends it with `Find(…)` or `Minerr(…)`. The one place where the order of regions matters.
 //!
 //! [`resolve`] walks the regions in document order (tracked deletions are already left out, so they
@@ -12,8 +12,8 @@ use crate::{CalcError, Expr, SolveKind, Stmt};
 const UNCLOSED: &str = "this Given has no Find or Minerr below it to end its block";
 /// An equation that no `Given` opens a block for.
 const NEEDS_GIVEN: &str = "an equation needs a Given above it";
-/// Anything but an equation inside a block.
-const ONLY_EQUATIONS: &str = "only equations (a == b) can go between Given and Find";
+/// A region that is neither an equation nor an initial guess for this solve.
+const INVALID_MEMBER: &str = "a Given block accepts only starting values for its unknowns followed by equations";
 /// A block that ends with no equation in it.
 const NO_EQUATIONS: &str = "a Given block needs at least one equation";
 
@@ -42,13 +42,13 @@ pub(super) struct Resolved {
     pub(super) strays: Vec<(usize, SolveKind)>,
 }
 
-/// The block being read: its members so far, its equations, and the errors of the members that
-/// aren't equations. Those are only errors once a `Find` or `Minerr` ends the block: until then a
+/// The block being read: its members, candidate guesses, equations, and errors. Those are only errors once a `Find` or `Minerr` ends the block: until then a
 /// lone `Given` (just typed, or left behind) breaks nothing below it.
 #[derive(Default)]
 struct Open {
     members: Vec<usize>,
     equations: Vec<(Expr, Expr)>,
+    guesses: Vec<(usize, String)>,
     errors: Vec<(usize, CalcError)>,
 }
 
@@ -57,7 +57,8 @@ struct Open {
 ///
 /// - A `Given` opens a block. One that comes while a block is open leaves that block unended (see
 ///   below) and opens a new one.
-/// - Inside a block, each equation (`a == b`) joins it and anything else is an error; a `Find` or
+/// - A plain definition before the first equation may supply a starting value for an unknown.
+///   Each equation (`a == b`) joins the block. Other calculations are errors; a `Find` or
 ///   `Minerr` inside an expression is one at once, as it is anywhere ([`crate::eval`]).
 /// - The first statement whose whole right side, or whole expression, is a `Find`/`Minerr` call
 ///   ends it. The call's arguments must be names, at least one, each once, and the block must hold
@@ -66,11 +67,12 @@ struct Open {
 /// - A `Given` that nothing ends is an error on that `Given` alone: nothing below it is an error
 ///   for being in its block, so the rest of the document keeps working, and its equations show
 ///   nothing, as a block's do.
-pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
+pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>], order: impl IntoIterator<Item = usize>) -> Resolved {
     let mut out = Resolved::default();
     let syntax = |message: &str| CalcError::Syntax(message.to_string());
     let mut open: Option<Open> = None;
-    for (i, stmt) in regions.iter_mut().enumerate() {
+    for i in order {
+        let Some(stmt) = regions.get_mut(i) else { continue };
         let Ok(stmt) = stmt else {
             // A region that doesn't parse still takes its place in an open block, which fails with it.
             if let Some(block) = &mut open {
@@ -94,6 +96,11 @@ pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
                     _ => None,
                 })
                 .collect();
+            for (region, name) in block.guesses {
+                if !unknowns.as_ref().is_some_and(|names| names.contains(&name)) {
+                    out.errors.push((region, syntax(INVALID_MEMBER)));
+                }
+            }
             let twice = unknowns.as_ref().and_then(|u| u.iter().enumerate().find(|&(k, n)| u[..k].contains(n)).map(|(_, n)| n.clone()));
             match unknowns.filter(|u| !u.is_empty()) {
                 Some(_) if block.equations.is_empty() => out.errors.push((i, syntax(NO_EQUATIONS))),
@@ -128,7 +135,13 @@ pub(super) fn resolve(regions: &mut [Result<Stmt, CalcError>]) -> Resolved {
                 // as it is outside a block (evaluating it gives the same error).
                 match nested_solve(other) {
                     Some(kind) => out.errors.push((i, crate::eval::not_the_whole_side(kind))),
-                    None => block.errors.push((i, syntax(ONLY_EQUATIONS))),
+                    None => match other {
+                        Stmt::Define { name, index: None, params, .. } if params.is_empty() && block.equations.is_empty() => {
+                            // The closing region already uses the unknown's ordinary definition as its starting value.
+                            block.guesses.push((i, name.clone()));
+                        }
+                        _ => block.errors.push((i, syntax(INVALID_MEMBER))),
+                    },
                 }
             }
             (_, None) => {}

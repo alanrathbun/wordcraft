@@ -275,6 +275,12 @@ impl WordApp {
             self.recovery_seen = true;
             self.sync_document();
         }
+        if matches!(id, "file.open" | "calc.importReview")
+            && let Ok(result) = &r
+            && let Some(review) = result.get("importReview")
+        {
+            dialogs::import_review::open(self, review);
+        }
         // An explicit save to the document's own file lets AutoSave keep writing there.
         if let Ok(v) = &r
             && matches!(id, "file.save" | "file.saveAs")
@@ -1138,6 +1144,9 @@ fn input_dialog_insert(id: &str, params: &Value) -> Option<&'static str> {
         "insert.calculation" if !has_value(params, "source") => Some("calculation"),
         "insert.calcValue" if !has_value(params, "name") => Some("calcValue"),
         "calc.edit" => Some("editCalculation"),
+        "insert.functionPlot" if no_settings(params) => Some("functionPlot"),
+        "chart.editFunctionPlot" if no_settings(params) => Some("editFunctionPlot"),
+        "calc.resultFormat" if no_settings(params) => Some("calcResultFormat"),
         _ => None,
     }
 }

@@ -20,7 +20,16 @@ fn calc_eq(id: u64, source: &str) -> InlineObject {
         linear: String::new(),
         display: false,
         math: Math::default(),
-        calc: Some(Box::new(CalcRegion { id, source: source.into(), unit: None, precision: None, numbered: false, state: CalcState::Fresh })),
+        calc: Some(Box::new(CalcRegion {
+            result_format: None,
+            worksheet_order: None,
+            id,
+            source: source.into(),
+            unit: None,
+            precision: None,
+            numbered: false,
+            state: CalcState::Fresh,
+        })),
     }
 }
 
@@ -2371,7 +2380,7 @@ fn simple_block() {
 
 const UNCLOSED: &str = "this Given has no Find or Minerr below it to end its block";
 const NEEDS_GIVEN: &str = "an equation needs a Given above it";
-const ONLY_EQUATIONS: &str = "only equations (a == b) can go between Given and Find";
+const INVALID_MEMBER: &str = "a Given block accepts only starting values for its unknowns followed by equations";
 
 #[test]
 fn block_errors() {
@@ -2417,8 +2426,8 @@ fn block_errors() {
     // A definition inside a block, or an unknown that isn't a name: the block's result fails, and
     // so does every use of it.
     for (inside, closing, at, message) in [
-        ("y := 2", "x_s := Find(x)", 4, ONLY_EQUATIONS),
-        ("x =", "x_s := Find(x)", 4, ONLY_EQUATIONS),
+        ("y := 2", "x_s := Find(x)", 4, INVALID_MEMBER),
+        ("x =", "x_s := Find(x)", 4, INVALID_MEMBER),
         ("x == 1.5", "x_s := Find(2·x)", 5, "Find's arguments are the unknowns, like Find(x, y)"),
         ("x == 1.5", "x_s := Minerr()", 5, "Minerr's arguments are the unknowns, like Minerr(x, y)"),
     ] {

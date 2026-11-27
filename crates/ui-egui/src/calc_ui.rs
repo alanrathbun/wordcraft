@@ -12,7 +12,7 @@
 use egui::{Pos2, Ui, vec2};
 use serde::Serialize;
 use serde_json::{Value, json};
-use wordcraft_doc::calc::{CalcRegion, CalcState, ColumnError, UnitSystem};
+use wordcraft_doc::calc::{CalcRegion, CalcState, ColumnError, NumberStyle, ResultFormat, UnitSystem};
 use wordcraft_doc::{Document, InlineObject, Pos, StoryRef};
 use wordcraft_engine::Session;
 
@@ -43,6 +43,8 @@ pub enum CalcDialog {
     Value(ValueForm),
     /// References › Calculation › Options.
     Options(OptionsForm),
+    ResultFormat(ResultFormatForm),
+    Plot(PlotForm),
 }
 
 impl CalcDialog {
@@ -52,6 +54,9 @@ impl CalcDialog {
             CalcDialog::Source(_) => "calculation",
             CalcDialog::Value(_) => "calcValue",
             CalcDialog::Options(_) => "calcOptions",
+            CalcDialog::ResultFormat(_) => "calcResultFormat",
+            CalcDialog::Plot(f) if f.editing => "editFunctionPlot",
+            CalcDialog::Plot(_) => "functionPlot",
         }
     }
 
@@ -62,6 +67,9 @@ impl CalcDialog {
             CalcDialog::Source(_) => "Calculation",
             CalcDialog::Value(_) => "Calculated Value",
             CalcDialog::Options(_) => "Calculation Options",
+            CalcDialog::ResultFormat(_) => "Result Format",
+            CalcDialog::Plot(f) if f.editing => "Edit Function Plot",
+            CalcDialog::Plot(_) => "Function Plot",
         }
     }
 
@@ -85,6 +93,24 @@ pub fn open(name: &str, app: &mut WordApp) -> Option<CalcDialog> {
         }
         "calcValue" => CalcDialog::Value(ValueForm::read(app)),
         "calcOptions" => CalcDialog::Options(OptionsForm::read(&app.session.doc)),
+        "functionPlot" => CalcDialog::Plot(PlotForm { editing: false, spec: Default::default(), message: String::new() }),
+        "editFunctionPlot" => CalcDialog::Plot(PlotForm {
+            editing: true,
+            spec: wordcraft_engine::cmd::chart::selected_chart(&app.session)?.plot.clone()?,
+            message: String::new(),
+        }),
+        "calcResultFormat" => {
+            let (_, region) = calc_at_caret(app)?;
+            let settings = app.session.doc.calc_settings.clone().unwrap_or_default();
+            let default = settings.result_format.unwrap_or(ResultFormat { decimals: settings.precision.min(15), ..Default::default() });
+            let format = region.result_format.unwrap_or(ResultFormat { decimals: region.precision.unwrap_or(default.decimals), ..default });
+            CalcDialog::ResultFormat(ResultFormatForm {
+                id: region.id,
+                inherit: region.result_format.is_none() && region.precision.is_none(),
+                format,
+                message: String::new(),
+            })
+        }
         _ => return None,
     })
 }
@@ -167,6 +193,8 @@ pub fn body(app: &mut WordApp, ui: &mut Ui, d: &mut CalcDialog) -> bool {
         CalcDialog::Source(b) => source_ui(app, ui, b),
         CalcDialog::Value(f) => value_ui(app, ui, f),
         CalcDialog::Options(f) => options_ui(app, ui, f),
+        CalcDialog::ResultFormat(f) => result_format_ui(app, ui, f),
+        CalcDialog::Plot(f) => plot_ui(app, ui, f),
     }
 }
 
@@ -375,7 +403,7 @@ fn calc_at_caret(app: &WordApp) -> Option<(Pos, CalcRegion)> {
 pub fn menu_items(app: &WordApp) -> Vec<(&'static str, &'static str, Value)> {
     let Some((at, c)) = calc_at_caret(app) else { return Vec::new() };
     let display = matches!(app.session.doc.para_at(&at).and_then(|p| p.object_at(at.off)), Some(InlineObject::Equation { display: true, .. }));
-    let mut items = vec![("Edit Calculation", "calc.edit", json!({}))];
+    let mut items = vec![("Edit Calculation", "calc.edit", json!({})), ("Result Format", "calc.resultFormat", json!({}))];
     if display {
         items.push(("Change to Inline", "equation.display", json!({"value": false})));
         items.push(("Align Left", "equation.justify", json!({"jc": "left"})));
@@ -916,16 +944,14 @@ fn value_ui(app: &mut WordApp, ui: &mut Ui, f: &mut ValueForm) -> bool {
         ui.label(tl!("No calculation defines a variable yet. Insert one with Insert › Calculation."));
     } else {
         egui::Grid::new("calc_value_grid").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
-            let label = ui.label(tl!("Variable"));
-            egui::ComboBox::from_id_salt("calc_value_name")
-                .selected_text(f.name.clone())
-                .show_ui(ui, |ui| {
-                    for n in &f.names {
-                        ui.selectable_value(&mut f.name, n.clone(), n);
-                    }
-                })
-                .response
-                .labelled_by(label.id);
+            use craft::ui::contract::{Bind, Entry, Show as _};
+            use craft::ui::pickers::Select;
+            use craft::ui::runtime::env::Label;
+            ui.label(tl!("Variable"));
+            let entries: Vec<_> = f.names.iter().map(|name| Entry::new(name.clone(), Label::from(name.clone()))).collect();
+            if let Some(name) = Select::new(Label::from(tl!("Variable")), Bind::given(f.name.clone()), &entries).show(ui).value() {
+                f.name = name.clone();
+            }
             ui.end_row();
             let label = ui.label(tl!("Unit (optional)"));
             ui.add(egui::TextEdit::singleline(&mut f.unit).desired_width(120.0)).labelled_by(label.id);
@@ -963,6 +989,104 @@ fn value_ui(app: &mut WordApp, ui: &mut Ui, f: &mut ValueForm) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
+#[derive(Clone, Debug, Serialize)]
+pub struct ResultFormatForm {
+    id: u64,
+    inherit: bool,
+    format: ResultFormat,
+    message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PlotForm {
+    editing: bool,
+    spec: wordcraft_doc::chart::PlotSpec,
+    message: String,
+}
+
+fn plot_ui(app: &mut WordApp, ui: &mut Ui, f: &mut PlotForm) -> bool {
+    for (label, value) in [
+        (tl!("Independent variable"), &mut f.spec.variable),
+        (tl!("Function or expression"), &mut f.spec.expression),
+        (tl!("Range or vector"), &mut f.spec.range),
+    ] {
+        let label = ui.label(label);
+        ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY)).labelled_by(label.id);
+    }
+    ui.label(tl!("Example range: 0, 0.1..10"));
+    error_line(ui, &f.message);
+    let (ok, cancel) = buttons(ui, tl!("OK"));
+    if cancel {
+        return true;
+    }
+    if ok {
+        let command = if f.editing { "chart.editFunctionPlot" } else { "insert.functionPlot" };
+        match app.run(command, json!(f.spec)) {
+            Ok(_) => return true,
+            Err(error) => f.message = error,
+        }
+    }
+    false
+}
+
+fn format_inputs(ui: &mut Ui, format: &mut ResultFormat) {
+    let label = |style| match style {
+        NumberStyle::General => tl!("General"),
+        NumberStyle::Decimal => tl!("Decimal"),
+        NumberStyle::Scientific => tl!("Scientific"),
+        NumberStyle::Engineering => tl!("Engineering"),
+        NumberStyle::Fraction => tl!("Fraction"),
+    };
+    let name = ui.label(tl!("Number format"));
+    egui::ComboBox::from_id_salt("number-format")
+        .selected_text(label(format.style))
+        .show_ui(ui, |ui| {
+            for style in [NumberStyle::General, NumberStyle::Decimal, NumberStyle::Scientific, NumberStyle::Engineering, NumberStyle::Fraction] {
+                ui.selectable_value(&mut format.style, style, label(style));
+            }
+        })
+        .response
+        .labelled_by(name.id);
+    let selector = |ui: &mut Ui, name, value: &mut u8| {
+        ui.horizontal(|ui| {
+            let label = ui.label(name);
+            ui.add(egui::DragValue::new(value).range(0..=15)).labelled_by(label.id);
+        });
+    };
+    if format.style == NumberStyle::Fraction {
+        selector(ui, tl!("Level of accuracy"), &mut format.accuracy);
+        ui.checkbox(&mut format.mixed_numbers, tl!("Use mixed numbers"));
+    } else {
+        selector(ui, tl!("Decimal places"), &mut format.decimals);
+        ui.checkbox(&mut format.trailing_zeros, tl!("Show trailing zeros"));
+        if format.style == NumberStyle::General {
+            ui.checkbox(&mut format.engineering_exponents, tl!("Use engineering exponents"));
+            selector(ui, tl!("Exponential threshold"), &mut format.exponential_threshold);
+        }
+        if matches!(format.style, NumberStyle::Scientific | NumberStyle::Engineering) {
+            ui.checkbox(&mut format.e_notation, tl!("Show exponents as E±000"));
+        }
+    }
+}
+
+fn result_format_ui(app: &mut WordApp, ui: &mut Ui, f: &mut ResultFormatForm) -> bool {
+    ui.checkbox(&mut f.inherit, tl!("Use document defaults"));
+    ui.add_enabled_ui(!f.inherit, |ui| format_inputs(ui, &mut f.format));
+    error_line(ui, &f.message);
+    let (ok, cancel) = buttons(ui, tl!("OK"));
+    if cancel {
+        return true;
+    }
+    if ok {
+        let format = (!f.inherit).then_some(f.format);
+        match app.run("calc.resultFormat", json!({"id": f.id, "resultFormat": format})) {
+            Ok(_) => return true,
+            Err(error) => f.message = error,
+        }
+    }
+    false
+}
+
 // Calculation Options
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -972,6 +1096,8 @@ pub struct OptionsForm {
     pub system: String,
     /// Decimal places, 0–15.
     pub precision: u8,
+    pub custom_format: bool,
+    pub format: ResultFormat,
     /// Recalculate only on request.
     pub manual: bool,
     /// What `g` means: `gravity` (Mathcad) or `gram` (SI).
@@ -997,6 +1123,8 @@ impl OptionsForm {
         OptionsForm {
             system: system.into(),
             precision: s.precision.min(15),
+            custom_format: s.result_format.is_some(),
+            format: s.result_format.unwrap_or(ResultFormat { decimals: s.precision.min(15), ..Default::default() }),
             manual: s.manual,
             g: g.into(),
             origin: s.origin.min(1),
@@ -1006,7 +1134,7 @@ impl OptionsForm {
 
     /// The `calc.settings` parameters.
     pub fn params(&self) -> Value {
-        json!({"system": self.system, "precision": self.precision.min(15), "manual": self.manual, "g": self.g, "origin": self.origin.min(1)})
+        json!({"system": self.system, "precision": self.precision.min(15), "manual": self.manual, "g": self.g, "origin": self.origin.min(1), "resultFormat": self.custom_format.then_some(self.format)})
     }
 }
 
@@ -1015,10 +1143,17 @@ fn options_ui(app: &mut WordApp, ui: &mut Ui, f: &mut OptionsForm) -> bool {
     ui.radio_value(&mut f.system, "us".to_string(), tl!("US customary"));
     ui.radio_value(&mut f.system, "si".to_string(), tl!("SI (metric)"));
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let label = ui.label(tl!("Decimal places"));
-        ui.add(egui::DragValue::new(&mut f.precision).range(0..=15)).labelled_by(label.id);
-    });
+    ui.checkbox(&mut f.custom_format, tl!("Customize the default result format"));
+    if f.custom_format {
+        format_inputs(ui, &mut f.format);
+    } else {
+        ui.horizontal(|ui| {
+            let label = ui.label(tl!("Decimal places"));
+            if ui.add(egui::DragValue::new(&mut f.precision).range(0..=15)).labelled_by(label.id).changed() {
+                f.format.decimals = f.precision;
+            }
+        });
+    }
     ui.add_space(6.0);
     ui.checkbox(&mut f.manual, tl!("Recalculate manually"))
         .on_hover_text(tl!("Results update only on References › Recalculate; until then they show out of date"));

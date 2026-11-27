@@ -307,6 +307,19 @@ pub fn free_names(s: &Stmt) -> Vec<String> {
                 continue;
             }
             Expr::Call(n, args) | Expr::Index(n, args) => {
+                if matches!(e, Expr::Call(..)) && n == "worksheetProgram" {
+                    let mut program = args.iter().collect::<Vec<_>>();
+                    while let Some(item) = program.pop() {
+                        if let Expr::Call(op, args) = item {
+                            if matches!(op.as_str(), "worksheetSet" | "worksheetSetCell" | "worksheetFor")
+                                && let Some(Expr::Text(name)) = args.first()
+                            {
+                                seen.insert(name);
+                            }
+                            program.extend(args);
+                        }
+                    }
+                }
                 stack.extend(args.iter().rev().map(Visit::Expr));
                 // `if(c, a, b)` is a keyword, not a function anything defines.
                 if matches!(e, Expr::Call(..)) && n == "if" {

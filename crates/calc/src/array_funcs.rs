@@ -63,7 +63,9 @@ pub(crate) fn call_array(name: &str, args: &[Data], exprs: &[Expr], cx: &Ctx<'_>
     type Run = fn(&str, &[Data], &[Expr], &Ctx<'_>) -> Result<Data, CalcError>;
     let run: Run = match name {
         "min" | "max" if args.iter().all(|a| matches!(a, Data::One(_))) => return None,
-        "min" | "max" => |name, args, _, cx| extreme(name, args, cx),
+        "min" | "max" => |name, args, _, cx| extreme(name, args, cx, false),
+        "worksheetMin" => |_, args, _, cx| extreme("min", args, cx, true),
+        "worksheetMax" => |_, args, _, cx| extreme("max", args, cx, true),
         "length" | "rows" | "cols" => |name, args, _, _| size(name, args),
         "sum" | "mean" => |name, args, _, cx| total(name, args, cx),
         "dot" => |_, args, exprs, cx| dot(args, exprs, cx),
@@ -73,6 +75,11 @@ pub(crate) fn call_array(name: &str, args: &[Data], exprs: &[Expr], cx: &Ctx<'_>
         "submatrix" => |_, args, exprs, cx| shape::submatrix(args, exprs, cx),
         "augment" => |_, args, exprs, cx| shape::augment(args, exprs, cx),
         "stack" => |_, args, exprs, cx| shape::stack(args, exprs, cx),
+        "worksheetData" => |_, args, _, cx| crate::worksheet_data::evaluate(args, cx),
+        "matcol" => |_, args, exprs, cx| shape::matcol(args, exprs, cx),
+        "vlookup" => |_, args, _, cx| shape::vlookup(args, cx),
+        "worksheetAugment" => |_, args, exprs, cx| shape::worksheet_augment(args, exprs, cx),
+        "worksheetStack" => |_, args, exprs, cx| shape::worksheet_stack(args, exprs, cx),
         "linterp" | "spline" => interpolate,
         "cspline" | "lspline" | "pspline" => |name, args, exprs, cx| fit::spline(name, args, exprs, cx),
         "regress" => |_, args, exprs, cx| fit::regress(args, exprs, cx),
@@ -91,10 +98,27 @@ pub(crate) fn call_array(name: &str, args: &[Data], exprs: &[Expr], cx: &Ctx<'_>
         return Some(Err(e));
     }
     // Numbers only, but for the sizes, `transpose`, `lookup`, `submatrix`, `augment` and `stack`.
-    if !matches!(name, "length" | "rows" | "cols" | "transpose" | "lookup" | "submatrix" | "augment" | "stack")
-        && let Some(text) = args.iter().find_map(Data::text)
+    if !matches!(
+        name,
+        "length"
+            | "rows"
+            | "cols"
+            | "transpose"
+            | "lookup"
+            | "submatrix"
+            | "augment"
+            | "stack"
+            | "worksheetData"
+            | "matcol"
+            | "vlookup"
+            | "worksheetAugment"
+            | "worksheetStack"
+    ) && let Some(text) = args.iter().find_map(Data::text)
     {
         return Some(Err(text_use(text, format!("in {name}"))));
+    }
+    if name == "lookup" && args.iter().any(|argument| matches!(argument, Data::MixedGrid(_))) {
+        return Some(Err(CalcError::Syntax("lookup needs homogeneous vectors; select a column first".into())));
     }
     Some(run(name, args, exprs, cx))
 }
@@ -105,7 +129,7 @@ fn items(d: &Data) -> &[Val] {
     match d {
         Data::One(v) => std::slice::from_ref(v),
         Data::Grid(g) => &g.items,
-        Data::Text(_) | Data::TextGrid(_) => &[],
+        Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_) => &[],
     }
 }
 
@@ -164,9 +188,19 @@ fn size(name: &str, args: &[Data]) -> Result<Data, CalcError> {
 
 /// `min` or `max` over every element of every argument, of one dimension. The smallest or largest
 /// of temperatures stands for what they do, as for single values.
-fn extreme(name: &str, args: &[Data], cx: &Ctx<'_>) -> Result<Data, CalcError> {
+fn extreme(name: &str, args: &[Data], cx: &Ctx<'_>, legacy_zero: bool) -> Result<Data, CalcError> {
     charge(cx, args.iter().map(|a| items(a).len()).fold(0, usize::saturating_add))?;
-    let values: Vec<Val> = args.iter().flat_map(|a| items(a).iter().copied()).collect();
+    let mut values: Vec<Val> = args.iter().flat_map(|a| items(a).iter().copied()).collect();
+    if legacy_zero
+        && let Some(dim) = values.iter().find(|v| !v.q.dim.is_dimensionless()).map(|v| v.q.dim)
+        && dim != Dim::TEMPERATURE
+    {
+        for value in &mut values {
+            if value.q.dim == Dim::ONE && value.q.value == 0.0 {
+                value.q.dim = dim;
+            }
+        }
+    }
     let quantities: Vec<Quantity> = values.iter().map(|v| v.q).collect();
     let q = funcs::call(name, &quantities).unwrap_or_else(|| Err(CalcError::Undefined(name.to_string())))?;
     Ok(Data::One(Val { q, t: picked(&values) }))
@@ -211,7 +245,7 @@ fn texts(d: &Data) -> &[String] {
     match d {
         Data::Text(s) => std::slice::from_ref(s),
         Data::TextGrid(g) => &g.items,
-        Data::One(_) | Data::Grid(_) => &[],
+        Data::One(_) | Data::Grid(_) | Data::MixedGrid(_) => &[],
     }
 }
 
@@ -298,6 +332,7 @@ fn transpose(args: &[Data], cx: &Ctx<'_>) -> Result<Data, CalcError> {
     match a {
         Data::Grid(g) => transposed(g).map(Data::Grid),
         Data::TextGrid(g) => transposed(g).map(Data::TextGrid),
+        Data::MixedGrid(g) => transposed(g).map(Data::MixedGrid),
         Data::One(_) | Data::Text(_) => Ok(a.clone()),
     }
 }
@@ -438,6 +473,7 @@ fn failures_of(d: &Data) -> Failures<'_> {
     match d {
         Data::Grid(g) => Failures::of(Some(g)),
         Data::TextGrid(g) => Failures::of(Some(g)),
+        Data::MixedGrid(g) => Failures::of(Some(g)),
         Data::One(_) | Data::Text(_) => Failures::of::<Val>(None),
     }
 }

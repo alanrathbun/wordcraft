@@ -468,6 +468,8 @@ fn pasted_box_copies_count_the_objects_they_copy() {
     let region = |source: usize, unit: usize, error: usize| {
         let state = if error > 0 { crate::calc::CalcState::Error("e".repeat(error)) } else { Default::default() };
         let calc = crate::calc::CalcRegion {
+            result_format: None,
+            worksheet_order: None,
             id: 1,
             source: "s".repeat(source),
             unit: (unit > 0).then(|| "u".repeat(unit)),

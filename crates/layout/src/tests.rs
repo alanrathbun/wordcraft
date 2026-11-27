@@ -12272,6 +12272,20 @@ fn an_equations_box_spans_its_width_and_its_line() {
     assert!(l.equation_box(&Pos::body(0, 6), 0).is_none());
 }
 
+#[test]
+fn wide_display_matrix_fits_inside_the_page_margins() {
+    let mut doc = Document::from_text("");
+    let columns = (0..24).map(|i| format!("result_{i:02}")).collect::<Vec<_>>().join("&");
+    let linear = format!("■({columns})");
+    let math = wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear(&linear), ..Default::default() };
+    let paragraph = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    paragraph.insert_object(0, InlineObject::Equation { linear, display: true, math, calc: None }, &Default::default()).unwrap();
+    let layout = lay(&doc);
+    let equation = layout.equation_box(&Pos::body(0, 0), 0).unwrap();
+    let body = layout.pages[0].body;
+    assert!(equation.x >= body.x - 0.1 && equation.x + equation.math.width <= body.x + body.w + 0.1);
+}
+
 /// Laying a paragraph out again (placed again after a page break before, or the rest of it again
 /// for a later page's PAGE fields) doesn't count its numbered equations twice: they read (1), (2), (3).
 #[test]

@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use craft_units::{Formatted, Precision, Quantity, Scale, UnitError, UnitSystem, format, parse_unit};
+use craft_units::{Formatted, Precision, Scale, UnitError, UnitSystem, format, parse_unit};
 use wordcraft_doc::calc::{self, CalcSettings, CalcState, CalcTable, ColumnError, GMeans, QuoteSpec, parse_calc_field};
 use wordcraft_doc::math::Arg;
 use wordcraft_doc::para::OBJ;
@@ -148,7 +148,16 @@ pub fn body_regions(doc: &Document) -> Vec<(Vec<u32>, usize, calc::CalcRegion)> 
         .into_iter()
         .zip(ids)
         .map(|(r, id)| {
-            let region = calc::CalcRegion { id, source: r.source, unit: r.unit, precision: r.precision, numbered: r.numbered, state: r.state };
+            let region = calc::CalcRegion {
+                result_format: r.result_format,
+                worksheet_order: r.worksheet_order,
+                id,
+                source: r.source,
+                unit: r.unit,
+                precision: r.precision,
+                numbered: r.numbered,
+                state: r.state,
+            };
             (r.at.path, r.off, region)
         })
         .collect()
@@ -215,16 +224,24 @@ fn names_of(doc: &Document) -> (Vec<u64>, Vec<u64>, Index) {
     (ids, table_ids, index)
 }
 
+/// Resolve the worksheet once, then feed its functions and variables to the plot sampler.
+pub fn sample_plots(doc: &Document, plots: &[wordcraft_doc::chart::PlotSpec]) -> Vec<Result<Vec<(f64, f64)>, CalcError>> {
+    let (_, _, index) = names_of(doc);
+    let settings = doc.calc_settings.clone().unwrap_or_default();
+    let (env, _, _) = evaluate(&index, &settings);
+    let budget = crate::eval::Pass::new(2_000_000);
+    plots.iter().map(|plot| crate::eval::sample_plot(&mut env.clone(), plot, &budget)).collect()
+}
+
 /// Whether a quoted value of the variable `name` can show it in `unit`: the unit must read
 /// ([`parse_unit`]) and, when the variable has a value now, be of its dimension (every element's,
 /// for a vector or matrix), and `°C`/`°F` only for an absolute temperature. A variable with no
 /// value now (an error) is checked when it has one; until then the quoted value shows `?`.
 pub fn check_quote_unit(doc: &Document, name: &str, unit: &str) -> Result<(), CalcError> {
-    parse_unit(unit)?;
     let (_, _, index) = names_of(doc);
     let settings = doc.calc_settings.clone().unwrap_or_default();
     let (env, _, _) = evaluate(&index, &settings);
-    env.check_display_unit(unit)?;
+    env.display_scale(unit)?;
     match env.data(name) {
         Some(data) => check_display(&env, unit, data),
         None => Ok(()),
@@ -317,6 +334,8 @@ pub(crate) struct At {
 }
 
 pub(crate) struct FoundRegion {
+    result_format: Option<calc::ResultFormat>,
+    worksheet_order: Option<u64>,
     pub(crate) at: At,
     /// Byte offset of its object character in the paragraph's text.
     off: usize,
@@ -624,6 +643,8 @@ fn visit(path: &[u32], p: &Paragraph, found: &mut Found) {
                     found.deleted.push((at(), c.id));
                 } else {
                     found.regions.push(FoundRegion {
+                        result_format: c.result_format,
+                        worksheet_order: c.worksheet_order,
                         at: at(),
                         off,
                         id: c.id,
@@ -752,6 +773,7 @@ struct Index {
     edited: Vec<bool>,
     /// Each region's own precision.
     precision: Vec<Option<u8>>,
+    formats: Vec<Option<calc::ResultFormat>>,
     /// The names each definition defines: a region's (several for `[a; b] := …`), or a column's
     /// heading (also when the column's values don't read).
     names: Vec<Vec<String>>,
@@ -769,8 +791,9 @@ struct Index {
 impl Index {
     fn build(regions: &[FoundRegion], ids: &[u64], tables: &[TableDefs], page_of: &dyn Fn(u64) -> Option<u32>) -> Index {
         let mut parsed: Vec<Result<Stmt, CalcError>> = regions.iter().map(|r| parse(&r.source)).collect();
-        // Only regions make blocks: the columns come after them.
-        let blocks = blocks::resolve(&mut parsed);
+        let mut region_order: Vec<_> = (0..regions.len()).collect();
+        region_order.sort_by_key(|&i| regions[i].worksheet_order.unwrap_or(u64::MAX));
+        let blocks = blocks::resolve(&mut parsed, region_order);
         let mut names: Vec<Vec<String>> =
             parsed.iter().map(|s| s.as_ref().map(|s| ast::defined_names(s).into_iter().map(str::to_string).collect()).unwrap_or_default()).collect();
         let mut columns = Vec::new();
@@ -788,6 +811,11 @@ impl Index {
         // document order already; the sort is stable.
         if !columns.is_empty() {
             places.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        }
+        // Imported worksheets can display calculations in an appendix while solving them
+        // at their source positions. Stable sort keeps ordinary content in document order.
+        if regions.iter().any(|r| r.worksheet_order.is_some()) {
+            places.sort_by_key(|&(_, _, i)| regions.get(i).and_then(|r| r.worksheet_order).unwrap_or(u64::MAX));
         }
         let order: Vec<usize> = places.into_iter().map(|(_, _, i)| i).collect();
         let mut owners: HashMap<String, usize> = HashMap::new();
@@ -871,7 +899,9 @@ impl Index {
         }
         let edited = regions.iter().map(|r| r.state == CalcState::EditedOutside).chain(columns.iter().map(|_| false)).collect();
         let precision = regions.iter().map(|r| r.precision).chain(columns.iter().map(|_| None)).collect();
-        let mut index = Index { parsed, early, owners, edited, precision, names, regions: regions.len(), columns, order, blocks: blocks.blocks };
+        let formats = regions.iter().map(|r| r.result_format).collect();
+        let mut index =
+            Index { parsed, early, owners, edited, precision, formats, names, regions: regions.len(), columns, order, blocks: blocks.blocks };
         // A region's own display unit applies when its source names none.
         for (stmt, r) in index.parsed.iter_mut().zip(regions) {
             if let (Ok(stmt), Some(unit)) = (stmt, r.unit.as_deref().filter(|u| !u.trim().is_empty())) {
@@ -932,7 +962,15 @@ fn graph(index: &Index) -> Vec<Node> {
         {
             continue;
         }
-        for name in free_names(stmt) {
+        let mut names = free_names(stmt);
+        if let Some(unit) = show_unit(stmt)
+            && !names.iter().any(|name| name == unit.trim())
+            && index.owners.contains_key(unit.trim())
+            && parse_unit(&unit).is_err()
+        {
+            names.push(unit.trim().to_owned());
+        }
+        for name in names {
             if let Some(&owner) = index.owners.get(&name) {
                 depend(&mut nodes, i, owner);
             }
@@ -954,6 +992,61 @@ fn graph(index: &Index) -> Vec<Node> {
         }
     }
     nodes
+}
+
+/// Match downstream calculation errors with their sole failing upstream region, when one can
+/// be established from the same dependencies used for recalculation.
+pub fn worksheet_error_roots(doc: &Document) -> HashMap<u64, u64> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Cause {
+        None,
+        One(u64),
+        Multiple,
+    }
+    let found = collect(&doc.body);
+    let (ids, _) = assign_ids(&found);
+    let settings = doc.calc_settings.clone().unwrap_or_default();
+    let tables = read_tables(&doc.body, &found.tables, &settings);
+    let index = Index::build(&found.regions, &ids, &tables, &|_| None);
+    let graph = graph(&index);
+    let upstream = CalcError::Upstream.to_string();
+    let downstream: Vec<_> = found.regions.iter().map(|r| matches!(&r.state, CalcState::Error(error) if *error == upstream)).collect();
+    let failed: Vec<_> = found.regions.iter().map(|r| matches!(&r.state, CalcState::Error(_))).collect();
+    let mut causes: Vec<_> = ids.iter().enumerate().map(|(i, id)| if failed[i] && !downstream[i] { Cause::One(*id) } else { Cause::None }).collect();
+    let mut pending = vec![0; ids.len()];
+    let mut users = vec![Vec::new(); ids.len()];
+    for (i, is_downstream) in downstream.iter().copied().enumerate() {
+        if is_downstream {
+            for &dependency in &graph[i].deps {
+                if failed.get(dependency) == Some(&true) {
+                    pending[i] += 1;
+                    users[dependency].push(i);
+                }
+            }
+        }
+    }
+    let mut ready: Vec<_> = pending.iter().enumerate().filter_map(|(i, &left)| (left == 0).then_some(i)).collect();
+    while let Some(i) = ready.pop() {
+        for &user in &users[i] {
+            causes[user] = match (causes[user], causes[i]) {
+                (_, Cause::None) => Cause::Multiple,
+                (Cause::None, cause) => cause,
+                (left, right) if left == right => left,
+                _ => Cause::Multiple,
+            };
+            pending[user] -= 1;
+            if pending[user] == 0 {
+                ready.push(user);
+            }
+        }
+    }
+    ids.into_iter()
+        .enumerate()
+        .filter_map(|(i, id)| match causes[i] {
+            Cause::One(root) if downstream[i] && pending[i] == 0 => Some((id, root)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Make region `i` depend on definition `on`: it waits for it, unless `on` has failed already.
@@ -1020,7 +1113,20 @@ fn evaluate(index: &Index, settings: &CalcSettings) -> (Env, Vec<Outcome>, Vec<b
             _ if upstream => Err(CalcError::Upstream),
             Some(Ok(stmt)) => run_stmt_in(&mut env, stmt, &pass).and_then(|data| {
                 let p = precision(index.precision.get(i).copied().flatten(), settings);
-                data.map(|d| format_data(&d, show_unit(stmt).as_deref(), unit_system(settings), p, env.origin())).transpose()
+                data.map(|d| {
+                    let scale = show_unit(stmt).as_deref().map(|unit| env.display_scale(unit)).transpose()?;
+                    let style = index.formats.get(i).copied().flatten().or(settings.result_format);
+                    let style = style.map(|mut style| {
+                        if index.formats.get(i).is_some_and(Option::is_none)
+                            && let Some(decimals) = index.precision.get(i).copied().flatten()
+                        {
+                            style.decimals = decimals;
+                        }
+                        style
+                    });
+                    format_data(&d, scale.as_ref(), unit_system(settings), p, style, env.origin())
+                })
+                .transpose()
             }),
             Some(Err(e)) => Err(e.clone()),
             None => Err(CalcError::Upstream),
@@ -1185,22 +1291,24 @@ fn show_unit(stmt: &Stmt) -> Option<String> {
 }
 
 /// `q` as number and unit text, in `unit` when given, else in the natural unit of `sys`.
-fn format_value(q: Quantity, unit: Option<&str>, sys: UnitSystem, p: Precision) -> Result<Formatted, CalcError> {
-    let scale = unit.map(parse_unit).transpose()?;
-    Ok(format(q, scale.as_ref(), sys, p)?)
-}
-
 /// A result as it is shown: one value or text, or a vector or matrix of its first [`MAX_SHOWN_ROWS`] rows
 /// and [`MAX_SHOWN_COLS`] columns (each element in `unit` when given); only those are formatted.
 /// An element that can't be formatted is named, counted from `origin`.
-fn format_data(d: &Data, unit: Option<&str>, sys: UnitSystem, p: Precision, origin: u8) -> Result<Shown, CalcError> {
+fn format_data(
+    d: &Data,
+    scale: Option<&Scale>,
+    sys: UnitSystem,
+    p: Precision,
+    style: Option<calc::ResultFormat>,
+    origin: u8,
+) -> Result<Shown, CalcError> {
+    let show = |v: Val| crate::number_format::quantity(v.q, scale, sys, p, style);
     match d {
-        Data::One(v) => format_value(v.q, unit, sys, p).map(Shown::One),
+        Data::One(v) => Ok(Shown::One(show(*v)?)),
         Data::Grid(g) => {
-            let scale = unit.map(parse_unit).transpose()?;
             let (rows, cols) = (g.rows.min(MAX_SHOWN_ROWS), g.cols.min(MAX_SHOWN_COLS));
             let shown: Vec<Val> = (0..rows).filter_map(|r| g.items.get(r.saturating_mul(g.cols)..)?.get(..cols)).flatten().copied().collect();
-            let (items, unit) = format_elements(&shown, &g.items, scale.as_ref(), sys, p).map_err(|(k, e)| {
+            let (items, unit) = format_elements(&shown, &g.items, scale, show).map_err(|(k, e)| {
                 // Element `k` of those shown, as an element of the whole grid.
                 let (r, c) = (k.checked_div(cols).unwrap_or(0), k.checked_rem(cols).unwrap_or(0));
                 array::element_error(g.rows, g.cols, r.saturating_mul(g.cols).saturating_add(c), origin, e.into())
@@ -1208,6 +1316,21 @@ fn format_data(d: &Data, unit: Option<&str>, sys: UnitSystem, p: Precision, orig
             Ok(Shown::Grid { rows, cols, items, unit, total_rows: g.rows, total_cols: g.cols })
         }
         Data::Text(t) => Ok(Shown::Text(t.clone())),
+        Data::MixedGrid(g) => {
+            let (rows, cols) = (g.rows.min(MAX_SHOWN_ROWS), g.cols.min(MAX_SHOWN_COLS));
+            let items = (0..rows)
+                .filter_map(|r| g.items.get(r * g.cols..)?.get(..cols))
+                .flatten()
+                .map(|cell| match cell {
+                    array::Cell::Number(value) => {
+                        show(*value).map(|shown| if shown.unit.is_empty() { shown.number } else { format!("{} {}", shown.number, shown.unit) })
+                    }
+                    array::Cell::Text(text) => Ok(text.clone()),
+                    array::Cell::Nested(value) => Ok(value.shape().map_or_else(|| "Value".into(), |(r, c)| format!("{r} × {c}"))),
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(Shown::TextGrid { rows, cols, items, total_rows: g.rows, total_cols: g.cols })
+        }
         Data::TextGrid(g) => {
             let (rows, cols) = (g.rows.min(MAX_SHOWN_ROWS), g.cols.min(MAX_SHOWN_COLS));
             let items: Vec<String> = (0..rows).filter_map(|r| g.items.get(r.saturating_mul(g.cols)..)?.get(..cols)).flatten().cloned().collect();
@@ -1224,11 +1347,10 @@ fn format_elements(
     shown: &[Val],
     all: &[Val],
     scale: Option<&Scale>,
-    sys: UnitSystem,
-    p: Precision,
+    show: impl Fn(Val) -> Result<Formatted, UnitError>,
 ) -> Result<(Vec<Formatted>, Option<String>), (usize, UnitError)> {
     let shared = scale.is_some() || all.windows(2).all(|w| matches!(w, [a, b] if a.q.dim == b.q.dim));
-    let mut items = shown.iter().enumerate().map(|(k, v)| format(v.q, scale, sys, p).map_err(|e| (k, e))).collect::<Result<Vec<_>, _>>()?;
+    let mut items = shown.iter().enumerate().map(|(k, v)| show(*v).map_err(|e| (k, e))).collect::<Result<Vec<_>, _>>()?;
     let mut common = None;
     if shared {
         for f in &mut items {
@@ -1252,6 +1374,7 @@ fn field_result(f: &FoundField, index: &Index, env: &Env, failed: &[bool], setti
         _ if !valid => None,
         (Some(Data::Grid(g)), Some(at)) => array::element_at(g, env.origin(), at).map(|v| Cow::Owned(Data::One(v))),
         (Some(Data::TextGrid(g)), Some(at)) => array::element_at(g, env.origin(), at).map(|t| Cow::Owned(Data::Text(t))),
+        (Some(Data::MixedGrid(g)), Some(at)) => array::element_at(g, env.origin(), at).map(|cell| Cow::Owned(cell.data())),
         (Some(d), None) => Some(Cow::Borrowed(d)),
         _ => None,
     };
@@ -1261,17 +1384,19 @@ fn field_result(f: &FoundField, index: &Index, env: &Env, failed: &[bool], setti
     if unit.is_some_and(|u| check_display(env, u, &data).is_err()) {
         return "?".to_string();
     }
+    let Ok(scale) = unit.map(|unit| env.display_scale(unit)).transpose() else { return "?".into() };
     let (sys, p) = (unit_system(settings), precision(spec.precision, settings));
     match &*data {
-        Data::One(v) => match format_value(v.q, unit, sys, p) {
+        Data::One(v) => match format(v.q, scale.as_ref(), sys, p) {
             Ok(shown) if shown.unit.is_empty() => render::text_number(&shown.number),
             Ok(shown) => format!("{} {}", render::text_number(&shown.number), shown.unit),
             Err(_) => "?".to_string(),
         },
-        Data::Grid(g) => quoted_list(g, unit, sys, p).unwrap_or_else(|| "?".to_string()),
+        Data::Grid(g) => quoted_list(g, scale.as_ref(), sys, p).unwrap_or_else(|| "?".to_string()),
         // A text is quoted as it is (a unit was refused above).
         Data::Text(t) => t.clone(),
         Data::TextGrid(g) => quoted_texts(g),
+        Data::MixedGrid(_) => "?".to_string(),
     }
 }
 
@@ -1297,10 +1422,9 @@ fn quoted_texts(g: &array::Grid<String>) -> String {
 /// A vector or matrix as a quoted list: its first [`MAX_QUOTED_VALUES`] values row by row, `, `
 /// between them (`; ` between a matrix's rows), with their shared unit once after them or each its
 /// own; then `, … (N values)` when there are more.
-fn quoted_list(g: &array::Grid, unit: Option<&str>, sys: UnitSystem, p: Precision) -> Option<String> {
-    let scale = unit.map(parse_unit).transpose().ok()?;
+fn quoted_list(g: &array::Grid, scale: Option<&Scale>, sys: UnitSystem, p: Precision) -> Option<String> {
     let shown = g.items.get(..MAX_QUOTED_VALUES).unwrap_or(&g.items);
-    let (items, common) = format_elements(shown, &g.items, scale.as_ref(), sys, p).ok()?;
+    let (items, common) = format_elements(shown, &g.items, scale, |v| format(v.q, scale, sys, p)).ok()?;
     let matrix = g.rows > 1 && g.cols > 1;
     let mut text = String::new();
     for (k, f) in items.iter().enumerate() {

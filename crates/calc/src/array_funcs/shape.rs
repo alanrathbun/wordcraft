@@ -7,7 +7,7 @@
 //! before copying them, and a text its bytes besides, as copying one does elsewhere.
 
 use super::{Ctx, arg_name, charge, shape};
-use crate::array::{self, Data, Grid, MAX_ELEMENTS, text_steps};
+use crate::array::{self, Cell, Data, Grid, MAX_ELEMENTS, text_steps};
 use crate::eval::Val;
 use crate::{CalcError, Expr};
 use craft_units::Dim;
@@ -20,6 +20,7 @@ const WHOLE: f64 = 1e-9;
 enum Block<'a> {
     Numbers(&'a [Val]),
     Texts(&'a [String]),
+    Mixed(&'a [Cell]),
 }
 
 /// An argument as a matrix.
@@ -37,21 +38,30 @@ impl<'a> Piece<'a> {
             Data::Grid(g) => Block::Numbers(&g.items),
             Data::Text(s) => Block::Texts(std::slice::from_ref(s)),
             Data::TextGrid(g) => Block::Texts(&g.items),
+            Data::MixedGrid(g) => Block::Mixed(&g.items),
         };
         Piece { rows, cols, block }
+    }
+
+    fn cell(&self, index: usize) -> Option<Cell> {
+        match self.block {
+            Block::Numbers(values) => values.get(index).copied().map(Cell::Number),
+            Block::Texts(values) => values.get(index).cloned().map(Cell::Text),
+            Block::Mixed(values) => values.get(index).cloned(),
+        }
     }
 
     fn numbers(&self) -> &'a [Val] {
         match self.block {
             Block::Numbers(v) => v,
-            Block::Texts(_) => &[],
+            Block::Texts(_) | Block::Mixed(_) => &[],
         }
     }
 
     fn texts(&self) -> &'a [String] {
         match self.block {
             Block::Texts(v) => v,
-            Block::Numbers(_) => &[],
+            Block::Numbers(_) | Block::Mixed(_) => &[],
         }
     }
 
@@ -126,7 +136,8 @@ pub(super) fn submatrix(args: &[Data], exprs: &[Expr], cx: &Ctx<'_>) -> Result<D
     let (c0, c1) = span(args, exprs, name, &Axis { what: "column", labels: ["ic", "jc"], len: piece.cols, at: 3 }, cx.origin)?;
     let size = (r1 - r0 + 1, c1 - c0 + 1);
     let order = (r0..=r1).flat_map(|i| (c0..=c1).map(move |j| (0, i * piece.cols + j))).collect::<Vec<_>>();
-    finish(&[piece], &order, size, cx)
+    let mixed = matches!(piece.block, Block::Mixed(_));
+    finish(&[piece], &order, size, cx, mixed)
 }
 
 /// How argument `i` is named in an error about several: its name when it is a bare name, else its
@@ -140,16 +151,16 @@ fn which(exprs: &[Expr], i: usize) -> String {
 
 /// `augment(A, B, …)`: the matrices side by side. They must have the same number of rows.
 pub(super) fn augment(args: &[Data], exprs: &[Expr], cx: &Ctx<'_>) -> Result<Data, CalcError> {
-    joined("augment", true, args, exprs, cx)
+    joined("augment", true, false, args, exprs, cx)
 }
 
 /// `stack(A, B, …)`: the matrices one below the other. They must have the same number of columns.
 pub(super) fn stack(args: &[Data], exprs: &[Expr], cx: &Ctx<'_>) -> Result<Data, CalcError> {
-    joined("stack", false, args, exprs, cx)
+    joined("stack", false, false, args, exprs, cx)
 }
 
 /// `augment` (`beside`) or `stack` of at least two matrices.
-fn joined(name: &str, beside: bool, args: &[Data], exprs: &[Expr], cx: &Ctx<'_>) -> Result<Data, CalcError> {
+fn joined(name: &str, beside: bool, mixed: bool, args: &[Data], exprs: &[Expr], cx: &Ctx<'_>) -> Result<Data, CalcError> {
     let pieces: Vec<Piece<'_>> = args.iter().map(Piece::of).collect();
     let (Some(first), true) = (pieces.first(), pieces.len() >= 2) else {
         return Err(CalcError::Arity(name.to_string(), 2));
@@ -176,13 +187,16 @@ fn joined(name: &str, beside: bool, args: &[Data], exprs: &[Expr], cx: &Ctx<'_>)
         taken = taken.saturating_add(own(p));
         if beside { at } else { at.saturating_mul(first.cols) }
     });
-    check_kinds(&pieces, starts, size, cx.origin)?;
+    let mixed = mixed || pieces.iter().any(|piece| matches!(piece.block, Block::Mixed(_)));
+    if !mixed {
+        check_kinds(&pieces, starts, size, cx.origin)?;
+    }
     let order: Vec<(usize, usize)> = if beside {
         (0..first.rows).flat_map(|i| pieces.iter().enumerate().flat_map(move |(p, m)| (0..m.cols).map(move |j| (p, i * m.cols + j)))).collect()
     } else {
         pieces.iter().enumerate().flat_map(|(p, m)| (0..m.rows.saturating_mul(m.cols)).map(move |k| (p, k))).collect()
     };
-    finish(&pieces, &order, size, cx)
+    finish(&pieces, &order, size, cx, mixed)
 }
 
 /// An error if `pieces` hold both texts and numbers; it names the first text and the first number
@@ -203,9 +217,22 @@ fn pick<'a, T>(order: &[(usize, usize)], from: impl Fn(usize) -> &'a [T]) -> Res
 
 /// The `rows` × `cols` matrix of the elements `order` names (a matrix and an element of it), all
 /// numbers or all texts. The elements are charged first, and the bytes of the texts besides.
-fn finish(pieces: &[Piece<'_>], order: &[(usize, usize)], (rows, cols): (usize, usize), cx: &Ctx<'_>) -> Result<Data, CalcError> {
+fn finish(pieces: &[Piece<'_>], order: &[(usize, usize)], (rows, cols): (usize, usize), cx: &Ctx<'_>, mixed: bool) -> Result<Data, CalcError> {
     rows.checked_mul(cols).filter(|&n| n <= MAX_ELEMENTS).ok_or(CalcError::TooLarge)?;
     charge(cx, order.len())?;
+    if mixed {
+        let cells = order
+            .iter()
+            .map(|&(p, k)| {
+                let cell = pieces.get(p).and_then(|piece| piece.cell(k)).ok_or_else(missing)?;
+                if let Some(text) = cell.text() {
+                    cx.pass.charge(text_steps(text))?;
+                }
+                Ok(cell)
+            })
+            .collect::<Result<Vec<_>, CalcError>>()?;
+        return array::cells_to_data(rows, cols, cells);
+    }
     if pieces.first().is_some_and(Piece::is_text) {
         let items = pick(order, |p| pieces.get(p).map_or(&[][..], Piece::texts))?;
         cx.pass.charge(items.iter().fold(0, |n: u64, s| n.saturating_add(text_steps(s))))?;
@@ -220,4 +247,64 @@ fn finish(pieces: &[Piece<'_>], order: &[(usize, usize)], (rows, cols): (usize, 
         (Some(v), true) => Ok(Data::One(v)),
         (last, _) => Grid::new(rows, cols, items.into_iter().chain(last).collect()).map(Data::Grid),
     }
+}
+
+/// Mathcad's column selector, preserving the selected cells' types.
+pub(super) fn matcol(args: &[Data], exprs: &[Expr], cx: &Ctx<'_>) -> Result<Data, CalcError> {
+    let [matrix, column] = args else { return Err(CalcError::Arity("matcol".into(), 2)) };
+    let piece = Piece::of(matrix);
+    let (rows, cols) = (piece.rows, piece.cols);
+    let label = arg_name(exprs, 0, "A");
+    let column = whole_index(column)
+        .map(|i| i - f64::from(cx.origin))
+        .filter(|i| *i >= 0.0 && *i < cols as f64)
+        .ok_or_else(|| CalcError::IndexRange(format!("matcol column is outside {label}")))? as usize;
+    let order = (0..rows).map(|row| (0, row * cols + column)).collect::<Vec<_>>();
+    let mixed = matches!(piece.block, Block::Mixed(_));
+    finish(&[piece], &order, (rows, 1), cx, mixed)
+}
+
+pub(super) fn worksheet_augment(args: &[Data], exprs: &[Expr], cx: &Ctx<'_>) -> Result<Data, CalcError> {
+    joined("augment", true, true, args, exprs, cx)
+}
+
+pub(super) fn worksheet_stack(args: &[Data], exprs: &[Expr], cx: &Ctx<'_>) -> Result<Data, CalcError> {
+    joined("stack", false, true, args, exprs, cx)
+}
+
+/// Match a key in the first column and return the indicated column as a vector, in row order.
+pub(super) fn vlookup(args: &[Data], cx: &Ctx<'_>) -> Result<Data, CalcError> {
+    let [key, matrix, column] = args else { return Err(CalcError::Arity("vlookup".into(), 3)) };
+    let piece = Piece::of(matrix);
+    let target = whole_index(column)
+        .map(|i| i - f64::from(cx.origin))
+        .filter(|i| *i >= 0.0 && *i < piece.cols as f64)
+        .ok_or_else(|| CalcError::IndexRange("vlookup column is outside the table".into()))? as usize;
+    if !matches!(key, Data::One(_) | Data::Text(_)) {
+        return Err(CalcError::Syntax("vlookup needs a single key".into()));
+    }
+    cx.pass.charge(matrix.copy_work())?;
+    let mut found = Vec::new();
+    for row in 0..piece.rows {
+        let start = row * piece.cols;
+        let matches = match (key, piece.cell(start).ok_or_else(missing)?) {
+            (Data::Text(a), Cell::Text(b)) => array::text_key(a) == array::text_key(&b),
+            (Data::One(a), Cell::Number(b)) => a.q.dim == b.q.dim && super::nearly_equal(a.q.value, b.q.value),
+            _ => false,
+        };
+        if matches {
+            found.push(piece.cell(start + target).ok_or_else(missing)?);
+        }
+    }
+    if found.is_empty() {
+        return Err(CalcError::Syntax("vlookup found no matching key".into()));
+    }
+    if let [only] = found.as_slice() {
+        return match only {
+            Cell::Number(value) => Grid::new(1, 1, vec![*value]).map(Data::Grid),
+            Cell::Text(text) => Grid::new(1, 1, vec![text.clone()]).map(Data::TextGrid),
+            Cell::Nested(_) => Grid::new(1, 1, found).map(Data::MixedGrid),
+        };
+    }
+    array::cells_to_data(found.len(), 1, found)
 }

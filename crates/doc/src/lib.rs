@@ -158,6 +158,12 @@ pub struct Document {
     /// saved natively, and taken as soon as the file is opened.
     #[serde(skip)]
     pub calc_store: Option<calc::CalcStore>,
+    /// Plain scalar results saved by a worksheet, keyed by imported calculation id.
+    #[serde(skip)]
+    pub worksheet_saved_results: std::collections::BTreeMap<u64, f64>,
+    /// This open document was imported from a worksheet and can be reviewed again.
+    #[serde(skip)]
+    pub worksheet_imported: bool,
 }
 
 #[cfg(test)]

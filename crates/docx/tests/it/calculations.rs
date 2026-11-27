@@ -3,7 +3,6 @@
 //! live again. An equation edited in Word is flagged, never overwritten.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Write};
 
 use wordcraft_calc::docx::{export, import};
 use wordcraft_doc::calc::{CalcRegion, CalcSettings, CalcState, CalcTable, ColumnError, QuoteSpec, UnitSystem, calc_field_instr};
@@ -31,7 +30,16 @@ fn calc_eq(id: u64, source: &str, display: bool) -> InlineObject {
         linear: String::new(),
         display,
         math: Math::default(),
-        calc: Some(Box::new(CalcRegion { id, source: source.into(), unit: None, precision: None, numbered: false, state: CalcState::Fresh })),
+        calc: Some(Box::new(CalcRegion {
+            result_format: None,
+            worksheet_order: None,
+            id,
+            source: source.into(),
+            unit: None,
+            precision: None,
+            numbered: false,
+            state: CalcState::Fresh,
+        })),
     }
 }
 
@@ -60,8 +68,14 @@ fn report() -> Document {
     };
     p.insert_object(off, field, &CharProps::default()).unwrap();
     d.body.push(para_block(p));
-    d.calc_settings =
-        Some(CalcSettings { system: UnitSystem::UsCustomary, precision: 2, manual: false, g: wordcraft_doc::calc::GMeans::Gram, origin: 0 });
+    d.calc_settings = Some(CalcSettings {
+        result_format: None,
+        system: UnitSystem::UsCustomary,
+        precision: 2,
+        manual: false,
+        g: wordcraft_doc::calc::GMeans::Gram,
+        origin: 0,
+    });
     wordcraft_calc::recalc(&mut d, &|_| None);
     d
 }
@@ -124,24 +138,23 @@ fn has_markers(doc: &Document) -> bool {
 }
 
 fn parts(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
-    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
-    let mut out = BTreeMap::new();
-    for i in 0..z.len() {
-        let mut f = z.by_index(i).unwrap();
-        let mut data = Vec::new();
-        f.read_to_end(&mut data).unwrap();
-        out.insert(f.name().to_string(), data);
-    }
-    out
+    let mut archive = craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let names: Vec<_> = archive.names().map(|name| name.into_owned()).collect();
+    names
+        .into_iter()
+        .map(|name| {
+            let bytes = archive.read(&name, 64 << 20).unwrap().unwrap();
+            (name, bytes)
+        })
+        .collect()
 }
 
 fn zip(parts: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
-    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut archive = craft_zip::Writer::new();
     for (name, bytes) in parts {
-        z.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
-        z.write_all(bytes).unwrap();
+        archive.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
     }
-    z.finish().unwrap().into_inner()
+    archive.finish().unwrap()
 }
 
 fn document_xml(bytes: &[u8]) -> String {

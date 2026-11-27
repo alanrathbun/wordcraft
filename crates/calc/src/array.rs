@@ -120,6 +120,83 @@ pub(crate) enum Data {
     Grid(Grid),
     Text(String),
     TextGrid(Grid<String>),
+    MixedGrid(Grid<Cell>),
+}
+
+/// A cell in imported tabular data. Text that looks numeric remains text.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Cell {
+    Number(Val),
+    Text(String),
+    Nested(Box<Data>),
+}
+
+impl Cell {
+    pub(crate) fn data(self) -> Data {
+        match self {
+            Self::Number(value) => Data::One(value),
+            Self::Text(text) => Data::Text(text),
+            Self::Nested(value) => *value,
+        }
+    }
+
+    pub(crate) fn from_data(value: Data) -> Self {
+        match value {
+            Data::One(value) => Self::Number(value),
+            Data::Text(text) => Self::Text(text),
+            other => Self::Nested(Box::new(other)),
+        }
+    }
+
+    pub(crate) fn copy_work(&self) -> u64 {
+        match self {
+            Self::Number(_) => 0,
+            Self::Text(text) => text_steps(text),
+            Self::Nested(value) => value.copy_work(),
+        }
+    }
+
+    pub(crate) fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Number(_) | Self::Nested(_) => None,
+        }
+    }
+}
+
+pub(crate) fn cells_to_data(rows: usize, cols: usize, mut cells: Vec<Cell>) -> Result<Data, CalcError> {
+    if rows == 1 && cols == 1 && cells.len() == 1 {
+        return cells.pop().map(Cell::data).ok_or(CalcError::TooLarge);
+    }
+    if cells.iter().all(|c| matches!(c, Cell::Number(_))) {
+        return Grid::new(
+            rows,
+            cols,
+            cells
+                .into_iter()
+                .filter_map(|c| match c {
+                    Cell::Number(value) => Some(value),
+                    Cell::Text(_) | Cell::Nested(_) => None,
+                })
+                .collect(),
+        )
+        .map(Data::Grid);
+    }
+    if cells.iter().all(|c| matches!(c, Cell::Text(_))) {
+        return Grid::new(
+            rows,
+            cols,
+            cells
+                .into_iter()
+                .filter_map(|c| match c {
+                    Cell::Text(text) => Some(text),
+                    Cell::Number(_) | Cell::Nested(_) => None,
+                })
+                .collect(),
+        )
+        .map(Data::TextGrid);
+    }
+    Grid::new(rows, cols, cells).map(Data::MixedGrid)
 }
 
 impl Data {
@@ -139,6 +216,7 @@ impl Data {
             Data::One(_) | Data::Text(_) => None,
             Data::Grid(g) => g.first_failure(origin),
             Data::TextGrid(g) => g.first_failure(origin),
+            Data::MixedGrid(g) => g.first_failure(origin),
         }
     }
 
@@ -149,6 +227,19 @@ impl Data {
             Data::Grid(g) => Value::Grid { rows: g.rows, cols: g.cols, items: g.items.iter().map(|v| v.q).collect() },
             Data::Text(s) => Value::Text(s.clone()),
             Data::TextGrid(g) => Value::TextGrid { rows: g.rows, cols: g.cols, items: g.items.clone() },
+            Data::MixedGrid(g) => Value::MixedGrid {
+                rows: g.rows,
+                cols: g.cols,
+                items: g
+                    .items
+                    .iter()
+                    .map(|cell| match cell {
+                        Cell::Number(value) => crate::CellValue::Number(value.q),
+                        Cell::Text(text) => crate::CellValue::Text(text.clone()),
+                        Cell::Nested(value) => crate::CellValue::Nested(Box::new(value.value())),
+                    })
+                    .collect(),
+            },
         }
     }
 
@@ -158,6 +249,7 @@ impl Data {
             Data::One(_) | Data::Text(_) => None,
             Data::Grid(g) => Some((g.rows, g.cols)),
             Data::TextGrid(g) => Some((g.rows, g.cols)),
+            Data::MixedGrid(g) => Some((g.rows, g.cols)),
         }
     }
 
@@ -171,6 +263,7 @@ impl Data {
             Data::Grid(g) => elements(g.rows, g.cols),
             Data::Text(s) => text_steps(s),
             Data::TextGrid(g) => g.items.iter().fold(elements(g.rows, g.cols), |n, s| n.saturating_add(text_steps(s))),
+            Data::MixedGrid(g) => g.items.iter().fold(elements(g.rows, g.cols), |n, cell| n.saturating_add(cell.copy_work())),
         }
     }
 
@@ -185,6 +278,7 @@ impl Data {
                 let mut texts = g.items.iter().enumerate().filter(|(k, _)| failures.at(*k).is_none());
                 texts.next().or_else(|| g.items.first().map(|s| (0, s))).map(|(_, s)| s.as_str())
             }
+            Data::MixedGrid(g) => g.items.iter().find_map(Cell::text),
             Data::One(_) | Data::Grid(_) => None,
         }
     }
@@ -273,7 +367,7 @@ pub(crate) fn map(a: &Data, origin: u8, lenient: bool, mut f: impl FnMut(Val) ->
             });
             build(g, origin, lenient, results)
         }
-        Data::Text(_) | Data::TextGrid(_) => Err(not_numbers(&[a])),
+        Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_) => Err(not_numbers(&[a])),
     }
 }
 
@@ -281,7 +375,7 @@ pub(crate) fn map(a: &Data, origin: u8, lenient: bool, mut f: impl FnMut(Val) ->
 fn grid_of(d: &Data) -> Option<&Grid> {
     match d {
         Data::Grid(g) => Some(g),
-        Data::One(_) | Data::Text(_) | Data::TextGrid(_) => None,
+        Data::One(_) | Data::Text(_) | Data::TextGrid(_) | Data::MixedGrid(_) => None,
     }
 }
 

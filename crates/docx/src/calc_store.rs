@@ -53,7 +53,8 @@ pub(crate) fn read_from_bytes(bytes: &[u8]) -> Option<CalcStore> {
                     let s = std::str::from_utf8(text.as_ref()).ok()?;
                     let unescaped = quick_xml::escape::unescape(s).ok()?;
                     let store: CalcStore = serde_json::from_str(&unescaped).ok()?;
-                    return (store.regions.len().saturating_add(store.tables.len()) <= MAX_STORED_REGIONS).then_some(store);
+                    return (store.regions.len().saturating_add(store.tables.len()).saturating_add(store.plots.len()) <= MAX_STORED_REGIONS)
+                        .then_some(store);
                 } else if !is_our_kind {
                     // The root is something else.
                     return None;
@@ -76,6 +77,8 @@ mod tests {
         CalcStore {
             settings: Default::default(),
             regions: vec![StoredRegion {
+                result_format: None,
+                worksheet_order: None,
                 id: 7,
                 source: "σ := P/A_b = ? ksi <&>".into(),
                 unit: None,
@@ -84,6 +87,7 @@ mod tests {
                 fingerprint: u64::MAX,
             }],
             tables: vec![StoredTable { id: 2, fingerprint: 7 }],
+            plots: Vec::new(),
         }
     }
 

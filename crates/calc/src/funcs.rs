@@ -7,7 +7,7 @@ use craft_units::{Dim, Quantity, UnitError};
 /// [`crate::array_funcs`]).
 const BUILTINS: &[&str] = &[
     "sqrt", "abs", "exp", "ln", "log", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "min", "max", "round", "floor",
-    "ceil", "mod", "Ceil", "Floor", "Round", "erf", "csc", "cot", "secant", "atanh", "J0", "J1",
+    "ceil", "trunc", "mod", "Ceil", "Floor", "Round", "erf", "csc", "cot", "secant", "atanh", "J0", "J1",
 ];
 
 /// The array functions' names: built-ins that take whole grids ([`crate::array_funcs`]).
@@ -33,6 +33,34 @@ const ARRAY_BUILTINS: &[&str] = &[
     "submatrix",
     "augment",
     "stack",
+    "worksheetData",
+    "matcol",
+    "vlookup",
+    "worksheetAugment",
+    "worksheetStack",
+    "worksheetProgram",
+    "worksheetAt",
+    "worksheetSetAt",
+    "worksheetCells",
+    "worksheetIf",
+    "worksheetRange",
+    "worksheetSet",
+    "worksheetSetCell",
+    "worksheetWhen",
+    "worksheetFor",
+    "worksheetBreak",
+    "worksheetReturn",
+    "worksheetEqual",
+    "worksheetNotEqual",
+    "worksheetConcat",
+    "worksheetNumberText",
+    "feetInches",
+    "worksheetTemperature",
+    "worksheetTemperatureDifference",
+    "worksheetAdd",
+    "worksheetSubtract",
+    "worksheetMin",
+    "worksheetMax",
 ];
 
 /// The names of the solver's words: `Given` opens a block of equations, `Find` and `Minerr` end it,
@@ -89,6 +117,7 @@ fn dispatch(name: &str, args: &[Quantity]) -> Result<Quantity, CalcError> {
         "atan" => angle1(name, args, f64::atan),
         "floor" => plain1(name, args, f64::floor),
         "ceil" => plain1(name, args, f64::ceil),
+        "trunc" => plain1(name, args, f64::trunc),
         "log" => log(args),
         "atan2" => atan2(args),
         "min" => extreme(name, args, f64::min),

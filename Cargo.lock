@@ -9121,10 +9121,13 @@ dependencies = [
 name = "wordcraft-calc"
 version = "0.18.1"
 dependencies = [
+ "base64 0.23.1",
  "craft-units",
+ "flate2",
  "libm",
  "proptest",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "wordcraft-doc",
 ]
@@ -9258,6 +9261,8 @@ dependencies = [
 name = "wordcraft-formats"
 version = "0.18.1"
 dependencies = [
+ "base64 0.23.1",
+ "cfb",
  "chardetng",
  "chrono",
  "craft-flow",
@@ -9277,6 +9282,7 @@ dependencies = [
  "craft-xlsx",
  "craft-zip",
  "encoding_rs",
+ "flate2",
  "log",
  "proptest",
  "quick-xml 0.41.0",

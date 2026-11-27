@@ -32,10 +32,7 @@ fn sources(a: &WordApp) -> Vec<String> {
 /// The open source box, if the dialog is one.
 fn calc_box(a: &WordApp) -> Option<calc_ui::CalcBox> {
     match a.calc_dialog.as_ref() {
-        Some(d) => match d {
-            CalcDialog::Source(b) => Some(b.clone()),
-            _ => None,
-        },
+        Some(CalcDialog::Source(b)) => Some(b.clone()),
         _ => None,
     }
 }
@@ -579,7 +576,13 @@ fn right_click_menu_numbers_a_calculation() {
         calc_ui::menu_items(a).into_iter().find(|(l, _, _)| *l == label).unwrap_or_else(|| panic!("no {label} in the menu"))
     };
     let labels: Vec<&str> = calc_ui::menu_items(&a).iter().map(|(l, _, _)| *l).collect();
-    assert_eq!(labels, ["Edit Calculation", "Change to Inline", "Align Left", "Align Center", "Align Right", "Add Equation Number", "Recalculate"]);
+    assert_eq!(
+        labels,
+        ["Edit Calculation", "Result Format", "Change to Inline", "Align Left", "Align Center", "Align Right", "Add Equation Number", "Recalculate"]
+    );
+    let (_, id, params) = pick(&a, "Result Format");
+    a.run(id, params).expect("opening the result format dialog from the menu works");
+    assert_eq!(a.calc_dialog.take().as_ref().map(CalcDialog::name), Some("calcResultFormat"));
     let (_, id, params) = pick(&a, "Add Equation Number");
     a.session.run(id, &params).expect("numbering a calculation from the menu works");
     assert!(regions(&a)[0].1.numbered, "the calculation is numbered");
@@ -595,7 +598,11 @@ fn right_click_menu_numbers_a_calculation() {
     a.session.run(id, &params).expect("making a calculation inline from the menu works");
     a.session.sel = wordcraft_engine::Selection { anchor: at.clone(), focus: at };
     let labels: Vec<&str> = calc_ui::menu_items(&a).iter().map(|(l, _, _)| *l).collect();
-    assert_eq!(labels, ["Edit Calculation", "Change to Display", "Add Equation Number", "Recalculate"], "inline: no alignment choices");
+    assert_eq!(
+        labels,
+        ["Edit Calculation", "Result Format", "Change to Display", "Add Equation Number", "Recalculate"],
+        "inline: no alignment choices"
+    );
     // Away from a calculation the menu adds nothing.
     assert!(calc_ui::menu_items(&app()).is_empty());
 }
@@ -1030,4 +1037,43 @@ fn erroring_tables_are_found_at_any_depth() {
             (wordcraft_doc::Path(vec![after as u32]), vec![(0, "D row 1 isn't a number".to_string())]),
         ]
     );
+}
+
+#[test]
+fn worksheet_import_review_jumps_to_the_reported_region() {
+    let worksheet = br#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"><regions>
+        <region top="10"><text><p>Worksheet introduction</p></text></region>
+        <region top="30" region-id="42"><component/></region>
+    </regions></worksheet>"#;
+    let mut h = ready(app());
+    let opened =
+        h.state_mut().run("file.open", json!({"path": "review.xmcd", "data": wordcraft_engine::cmd::insert::base64_encode(worksheet)})).unwrap();
+    let pos: Pos = serde_json::from_value(opened["importReview"][0]["pos"].clone()).unwrap();
+    h.run_steps(3);
+    h.get_by_label("Import warning: [Mathcad region 42: external component was not imported]").click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.sel.focus, pos);
+    let document = h.state().session.document_id();
+    h.state_mut().run("calc.importReview", json!({})).unwrap();
+    h.run_steps(3);
+    h.get_by_label("Import warning: [Mathcad region 42: external component was not imported]").click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.document_id(), document);
+    assert_eq!(h.state().session.sel.focus, pos);
+}
+
+#[test]
+fn worksheet_import_review_expands_a_root_errors_dependents() {
+    let worksheet = br#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+        <region top="10"><math><m:define><m:id>RootFailure</m:id><m:id>MissingValue</m:id></m:define></math></region>
+        <region top="30"><math><m:define><m:id>ChildFailure</m:id><m:id>RootFailure</m:id></m:define></math></region>
+    </regions></worksheet>"#;
+    let mut h = ready(app());
+    h.state_mut().run("file.open", json!({"path": "groups.xmcd", "data": wordcraft_engine::cmd::insert::base64_encode(worksheet)})).unwrap();
+    let child = "Calculation error ChildFailure := RootFailure: depends on a calculation with an error";
+    h.run_steps(3);
+    assert!(h.query_by_label(child).is_none());
+    h.get_by_label("Show dependent calculations (1)").click();
+    h.run_steps(3);
+    assert!(h.query_by_label(child).is_some());
 }

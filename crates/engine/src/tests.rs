@@ -2990,10 +2990,16 @@ fn calc_survives_native_format() {
     use wordcraft_doc::calc::{CalcRegion, CalcSettings, CalcState, QuoteSpec, UnitSystem, calc_field_instr};
     use wordcraft_doc::para::{InlineObject, Paragraph};
     let mut p = Paragraph::with_text("", Default::default());
-    let region =
-        CalcRegion {
-            id: 3, source: "σ_max := P / A".into(), unit: Some("ksi".into()), precision: Some(2), numbered: false, state: CalcState::Stale
-        };
+    let region = CalcRegion {
+        result_format: None,
+        worksheet_order: None,
+        id: 3,
+        source: "σ_max := P / A".into(),
+        unit: Some("ksi".into()),
+        precision: Some(2),
+        numbered: false,
+        state: CalcState::Stale,
+    };
     let calc = InlineObject::Equation { linear: "σ_max=12.5".into(), display: true, math: Default::default(), calc: Some(Box::new(region)) };
     let quoted = InlineObject::Field {
         instr: calc_field_instr(&QuoteSpec { name: "σ_max".into(), unit: Some("ksi".into()), precision: Some(2), index: None }),
@@ -3009,7 +3015,14 @@ fn calc_survives_native_format() {
     }
     let mut doc = wordcraft_doc::Document::new();
     doc.body = vec![wordcraft_doc::para_block(p)];
-    doc.calc_settings = Some(CalcSettings { system: UnitSystem::Si, precision: 5, manual: true, g: wordcraft_doc::calc::GMeans::Gram, origin: 0 });
+    doc.calc_settings = Some(CalcSettings {
+        result_format: None,
+        system: UnitSystem::Si,
+        precision: 5,
+        manual: true,
+        g: wordcraft_doc::calc::GMeans::Gram,
+        origin: 0,
+    });
     let saved = crate::io::save_bytes("calc.json", &doc).unwrap();
     // The file itself holds everything as it was, state included.
     let back: wordcraft_doc::Document = serde_json::from_slice(&saved).unwrap();

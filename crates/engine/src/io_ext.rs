@@ -104,7 +104,7 @@ pub fn save(ext: &str, doc: &Document, opts: &crate::io::ExportOptions) -> Optio
 /// equation in a content control tagged with its id, and the store of their sources to save
 /// beside it (`wordcraft_calc::docx::export`); otherwise `doc` itself. `doc` never changes.
 fn for_docx(doc: &Document) -> std::borrow::Cow<'_, Document> {
-    if !crate::cmd::calc::has_calc(doc) && doc.calc_settings.is_none() {
+    if !crate::cmd::calc::has_calc(doc) && doc.calc_settings.is_none() && crate::cmd::chart::plot_positions(doc).is_empty() {
         return std::borrow::Cow::Borrowed(doc);
     }
     let (mut copy, store) = wordcraft_calc::docx::export(doc);

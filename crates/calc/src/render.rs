@@ -92,8 +92,24 @@ pub fn display(stmt_src: &str, shown: Option<&Formatted>, state: &CalcState) -> 
 
 /// Render an equality for display outside a solve block, with no result or calculation state.
 pub fn standalone_equality(lhs: Expr, rhs: Expr) -> (String, Math) {
-    let display = rendered(&Ok(Stmt::Constraint { lhs, rhs }), "", None, &CalcState::Fresh);
-    (display.linear, Math { nodes: display.math, ..Math::default() })
+    unevaluated(&Stmt::Constraint { lhs, rhs }, true)
+}
+
+/// Render a statement as editable math without evaluating it or adding a result.
+pub fn unevaluated(stmt: &Stmt, definitions_as_equalities: bool) -> (String, Math) {
+    let mut out = Out::default();
+    let split = write_stmt(stmt, &mut out, definitions_as_equalities);
+    let parse = |text| restore_pieces(parse_linear(text), &out.pieces, &out.nodes);
+    let nodes = if let Some(at) = split {
+        let (lhs, rhs) = out.parsed.split_at(at);
+        let mut nodes = parse(lhs);
+        nodes.push(bold_equality());
+        nodes.extend(parse(rhs));
+        nodes
+    } else {
+        parse(&out.parsed)
+    };
+    (out.linear, Math { nodes, ..Math::default() })
 }
 
 /// A display: the linear text and the math tree to store on the equation.
@@ -117,7 +133,7 @@ pub(crate) fn rendered(stmt: &Result<Stmt, CalcError>, src: &str, shown: Option<
     let mut out = Out::default();
     let shows = match stmt {
         Ok(stmt) => {
-            write_stmt(stmt, &mut out);
+            write_stmt(stmt, &mut out, false);
             shows_value(stmt)
         }
         Err(_) => {
@@ -156,7 +172,15 @@ pub(crate) fn rendered(stmt: &Result<Stmt, CalcError>, src: &str, shown: Option<
 /// A formatted number and its unit, as linear text (`600 "psi"`) and math nodes.
 fn push_value(f: &Formatted, linear: &mut String, math: &mut Arg) {
     let number = linear_number(&f.number);
-    math.extend(restore_pieces(parse_linear(&number), &[], &[]));
+    if number.contains('E') {
+        math.push(MNode::Run(unit_run(number.clone())));
+    } else if let Some((whole, fraction)) = number.split_once(' ').filter(|(_, part)| part.contains('/')) {
+        math.extend(parse_linear(whole));
+        math.push(MNode::Run(unit_run(THIN_SPACE.to_string())));
+        math.extend(parse_linear(fraction));
+    } else {
+        math.extend(restore_pieces(parse_linear(&number), &[], &[]));
+    }
     linear.push_str(&number);
     push_unit(&f.unit, linear, math);
 }
@@ -167,6 +191,7 @@ fn push_unit(text: &str, linear: &mut String, math: &mut Arg) {
     if !text.is_empty() {
         linear.push_str(&format!(" \"{text}\""));
         if text.contains(['/', '^', '·', '*', '⋅', '('])
+            && craft_units::parse_unit(text).is_ok()
             && let Ok(Stmt::Eval { expr, .. }) = parse(&format!("{text} ="))
         {
             math.push(MNode::Run(unit_run(THIN_SPACE.to_string())));
@@ -354,6 +379,28 @@ pub(crate) fn unnumbered(nodes: &[MNode]) -> Option<Arg> {
     Some(out)
 }
 
+/// Read a unitless scalar from a calculation's rendered result, at its display precision.
+pub fn displayed_unitless_scalar(linear: &str) -> Option<f64> {
+    let Shown::One(value) = shown_result(linear)? else { return None };
+    if !value.unit.is_empty() {
+        return None;
+    }
+    let numeric = value.number.replace("×10^", "e");
+    let number = if let Some((left, denominator)) = numeric.split_once('/') {
+        let denominator: f64 = denominator.parse().ok()?;
+        if let Some((whole, numerator)) = left.split_once(' ') {
+            let whole: f64 = whole.parse().ok()?;
+            let fraction = numerator.parse::<f64>().ok()? / denominator;
+            whole + fraction.copysign(whole)
+        } else {
+            left.parse::<f64>().ok()? / denominator
+        }
+    } else {
+        numeric.parse().ok()?
+    };
+    number.is_finite().then_some(number)
+}
+
 /// The result shown in a display made by [`rendered`] (`…=600 "psi"`, `…=[■(0.84@1.05)] "in"`,
 /// `…="OK"`, `…=[■("OK"@"NG")]`), read back from its linear text; `None` when the text doesn't end
 /// in a result [`rendered`] could have written. The text comes from files, so the work is bounded
@@ -411,7 +458,7 @@ fn value_result(text: &str) -> Option<Formatted> {
         None => (text, String::new()),
     };
     let number = number.replace("^(-", "^-").replace(')', "");
-    let numeric = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '×' | '^'));
+    let numeric = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '×' | '^' | 'E' | '+' | '/' | ' '));
     (numeric && number.chars().any(|c| c.is_ascii_digit()) && !unit.contains('"')).then_some(Formatted { number, unit })
 }
 
@@ -661,7 +708,7 @@ impl Out {
     fn equals(&mut self) {
         self.linear.push_str("==");
         let k = self.nodes.len();
-        self.nodes.push(MNode::Run(MRun { text: "=".to_string(), sty: Some(MSty::Bold), ..MRun::default() }));
+        self.nodes.push(bold_equality());
         self.sentinel(Piece { text: k.to_string(), kind: Kind::Node(k) }, "==");
     }
 
@@ -910,7 +957,11 @@ enum Step<'a> {
     Cmp(Cmp),
 }
 
-fn write_stmt(stmt: &Stmt, out: &mut Out) {
+fn bold_equality() -> MNode {
+    MNode::Run(MRun { text: "=".to_string(), sty: Some(MSty::Bold), ..MRun::default() })
+}
+
+fn write_stmt(stmt: &Stmt, out: &mut Out, definitions_as_equalities: bool) -> Option<usize> {
     match stmt {
         Stmt::Define { name, index, params, body, .. } => {
             match index {
@@ -938,8 +989,9 @@ fn write_stmt(stmt: &Stmt, out: &mut Out) {
                 }
                 out.text(")");
             }
-            out.text("≔");
+            let split = definition_operator(out, definitions_as_equalities);
             write_expr(body, out);
+            return split;
         }
         Stmt::Eval { expr, .. } => write_expr(expr, out),
         Stmt::Given => out.name_piece("Given", Kind::Upright),
@@ -950,9 +1002,21 @@ fn write_stmt(stmt: &Stmt, out: &mut Out) {
         }
         Stmt::DefineMany { names, body, .. } => {
             out.name_column(names);
-            out.text("≔");
+            let split = definition_operator(out, definitions_as_equalities);
             write_expr(body, out);
+            return split;
         }
+    }
+    None
+}
+
+fn definition_operator(out: &mut Out, equal: bool) -> Option<usize> {
+    if equal {
+        out.linear.push_str("==");
+        Some(out.parsed.len())
+    } else {
+        out.text("≔");
+        None
     }
 }
 
@@ -1162,6 +1226,8 @@ fn write_expr(root: &Expr, out: &mut Out) {
                 }
                 todo.push(Step::Text("√"));
             }
+            Expr::Call(name, _) if name == "worksheetData" => out.text("Worksheet data"),
+            Expr::Call(name, _) if name == "worksheetProgram" => out.text("Legacy worksheet program"),
             Expr::Call(name, args) => {
                 // UnicodeMath builds `sin(…)` into a function applied to its operand and drops
                 // the operand's parentheses (shown as `sin θ`), so anything but a lone atom gets a
