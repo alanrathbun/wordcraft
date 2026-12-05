@@ -9,6 +9,9 @@
 //! the bar `calc.resolveEdited` and the table item `calc.dataTable`. Shown through
 //! the calculation dialog.
 
+use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
+use craft::ui::form::Field;
+use craft::ui::pickers::Select;
 use egui::{Pos2, Ui, vec2};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1037,16 +1040,16 @@ fn format_inputs(ui: &mut Ui, format: &mut ResultFormat) {
         NumberStyle::Engineering => tl!("Engineering"),
         NumberStyle::Fraction => tl!("Fraction"),
     };
-    let name = ui.label(tl!("Number format"));
-    egui::ComboBox::from_id_salt("number-format")
-        .selected_text(label(format.style))
-        .show_ui(ui, |ui| {
-            for style in [NumberStyle::General, NumberStyle::Decimal, NumberStyle::Scientific, NumberStyle::Engineering, NumberStyle::Fraction] {
-                ui.selectable_value(&mut format.style, style, label(style));
-            }
-        })
-        .response
-        .labelled_by(name.id);
+    let styles = [NumberStyle::General, NumberStyle::Decimal, NumberStyle::Scientific, NumberStyle::Engineering, NumberStyle::Fraction];
+    let entries: Vec<Entry<u8>> = styles.iter().zip(0u8..).map(|(style, index)| Entry::new(index, label(*style))).collect();
+    let current = styles.iter().zip(0u8..).find(|(style, _)| **style == format.style).map_or(0, |(_, index)| index);
+    let mut picked = None;
+    Field::new(tl!("Number format")).show(ui, |ui, _| {
+        picked = Select::new(tl!("Number format"), Bind::given(current), &entries).show(ui).events.committed().copied();
+    });
+    if let Some(style) = picked.and_then(|index| styles.get(usize::from(index))) {
+        format.style = *style;
+    }
     let selector = |ui: &mut Ui, name, value: &mut u8| {
         ui.horizontal(|ui| {
             let label = ui.label(name);

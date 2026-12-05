@@ -159,6 +159,16 @@ impl WordApp {
         self.execute_command(id, params, false)
     }
 
+    /// Opening a worksheet, or asking for its review again, shows what the import changed or left out.
+    fn show_import_review(&mut self, id: &str, result: &Result<Value, String>) {
+        if matches!(id, "file.open" | "calc.importReview")
+            && let Ok(result) = result
+            && let Some(review) = result.get("importReview")
+        {
+            dialogs::import_review::open(self, review);
+        }
+    }
+
     fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
@@ -343,12 +353,7 @@ impl WordApp {
             self.recovery_seen = true;
             self.sync_document();
         }
-        if matches!(id, "file.open" | "calc.importReview")
-            && let Ok(result) = &r
-            && let Some(review) = result.get("importReview")
-        {
-            dialogs::import_review::open(self, review);
-        }
+        self.show_import_review(id, &r);
         if let Ok(v) = &r {
             self.note_file_on_disk(id, &params, v);
         }

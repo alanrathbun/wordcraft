@@ -403,33 +403,14 @@ fn expr(node: &Node, names: &Names, locals: &[String]) -> Option<String> {
     let children: Vec<_> = node.math().collect();
     let result = match (node.name.as_str(), children.as_slice()) {
         ("id", []) if node.text.trim() == "%" => "0.01".into(),
-        ("id", []) => {
-            let name = names.identifier(node)?;
-            if let Some(local) = names.program_locals.get(&name) {
-                local.clone()
-            } else if locals.contains(&name) {
-                name
-            } else if let Some(current) = names.current.get(&name) {
-                current.clone()
-            } else if name == "R" {
-                "°R".into()
-            } else if name == "lb" {
-                "lbm".into()
-            } else {
-                name
-            }
-        }
+        ("id", []) => name_in_scope(names.identifier(node)?, names, locals),
         ("real", []) => {
             let value = node.text.trim();
             value.parse::<f64>().ok().filter(|number| number.is_finite())?;
             if value.starts_with('-') { format!("({value})") } else { value.trim_start_matches('+').to_owned() }
         }
         ("mixed", [whole, numerator, denominator]) if whole.name == "whole" && numerator.name == "numerator" && denominator.name == "denominator" => {
-            let whole = fraction_part(whole)?.parse::<i64>().ok()?;
-            let numerator = fraction_part(numerator)?.parse::<u64>().ok()?;
-            let denominator = fraction_part(denominator)?.parse::<u64>().ok().filter(|v| *v > 0)?;
-            let sign = if whole < 0 { "-" } else { "+" };
-            format!("({whole} {sign} ({numerator} / {denominator}))")
+            mixed_number(whole, numerator, denominator)?
         }
         ("str", []) if !node.text.contains(['"', '\\', '\n', '\r']) => format!("\"{}\"", node.text),
         ("str", []) => return worksheet_data(1, 1, std::iter::once(node)),
@@ -451,30 +432,7 @@ fn expr(node: &Node, names: &Names, locals: &[String]) -> Option<String> {
             }
         }
         ("apply", [operator, operands @ ..]) => apply(operator, operands, names, locals)?,
-        ("matrix", items) if names.in_program => {
-            let rows = node.attr("rows").parse::<usize>().ok()?;
-            let cols = node.attr("cols").parse::<usize>().ok()?;
-            if rows.checked_mul(cols)? != items.len() || items.is_empty() {
-                return None;
-            }
-            format!("worksheetCells({rows}, {cols}, {})", expressions(items, names, locals)?.join(", "))
-        }
-        ("matrix", items) => {
-            let rows = node.attr("rows").parse::<usize>().ok()?;
-            let cols = node.attr("cols").parse::<usize>().ok()?;
-            if cols == 0 || rows == 0 || rows.checked_mul(cols)? != items.len() || items.len() > 10_000 {
-                return None;
-            }
-            if items.len() > 4096 || (items.iter().any(|cell| cell.name == "str") && items.iter().any(|cell| cell.name == "real")) {
-                return worksheet_data(rows, cols, items.iter().copied());
-            }
-            let items = expressions(items, names, locals)?;
-            if rows == 1 && cols > 1 {
-                return Some(format!("transpose([{}])", items.join("; ")));
-            }
-            let rows: Vec<_> = items.chunks(cols).map(|row| row.join(", ")).collect();
-            format!("[{}]", rows.join("; "))
-        }
+        ("matrix", items) => return matrix(node, items, names, locals),
         ("range", [sequence, last]) if sequence.name == "sequence" => {
             let [first, second] = sequence.math().collect::<Vec<_>>().try_into().ok()?;
             format!("{}, {}..{}", expr(first, names, locals)?, expr(second, names, locals)?, expr(last, names, locals)?)
@@ -485,19 +443,7 @@ fn expr(node: &Node, names: &Names, locals: &[String]) -> Option<String> {
         }
         ("program" | "test" | "then" | "else", [expression]) => return expr(expression, names, locals),
         ("program", [branch, fallback]) if branch.name == "ifThen" && fallback.name == "otherwise" => {
-            let [test, yes] = branch.math().collect::<Vec<_>>().try_into().ok()?;
-            let [no] = fallback.math().collect::<Vec<_>>().try_into().ok()?;
-            let (yes, no) = if yes.name == "localDefine" && no.name == "localDefine" {
-                let [yes_name, yes] = yes.math().collect::<Vec<_>>().try_into().ok()?;
-                let [no_name, no] = no.math().collect::<Vec<_>>().try_into().ok()?;
-                if yes_name.name != "id" || no_name.name != "id" || identifier(yes_name)? != identifier(no_name)? {
-                    return None;
-                }
-                (yes, no)
-            } else {
-                (yes, no)
-            };
-            format!("if({}, {}, {})", expr(test, names, locals)?, expr(yes, names, locals)?, expr(no, names, locals)?)
+            two_way_program(branch, fallback, names, locals)?
         }
         ("program", _) => return program::source(node, names, locals),
         ("if", [test, yes, no]) if test.name == "test" && yes.name == "then" && no.name == "else" => {
@@ -506,6 +452,79 @@ fn expr(node: &Node, names: &Names, locals: &[String]) -> Option<String> {
         _ => return None,
     };
     (result.len() <= 16 * 1024).then_some(result)
+}
+
+/// The source name for the worksheet's `name`: a program's local, a name in scope, the current
+/// definition of a redefined name, or one of the unit names the worksheet spells differently.
+fn name_in_scope(name: String, names: &Names, locals: &[String]) -> String {
+    if let Some(local) = names.program_locals.get(&name) {
+        return local.clone();
+    }
+    if locals.contains(&name) {
+        return name;
+    }
+    if let Some(current) = names.current.get(&name) {
+        return current.clone();
+    }
+    match name.as_str() {
+        "R" => "°R".into(),
+        "lb" => "lbm".into(),
+        _ => name,
+    }
+}
+
+/// A mixed number (a whole part and a fraction) as a sum.
+fn mixed_number(whole: &Node, numerator: &Node, denominator: &Node) -> Option<String> {
+    let whole = fraction_part(whole)?.parse::<i64>().ok()?;
+    let numerator = fraction_part(numerator)?.parse::<u64>().ok()?;
+    let denominator = fraction_part(denominator)?.parse::<u64>().ok().filter(|v| *v > 0)?;
+    let sign = if whole < 0 { "-" } else { "+" };
+    Some(format!("({whole} {sign} ({numerator} / {denominator}))"))
+}
+
+/// A matrix: in a program its cells as written, elsewhere a matrix literal, or worksheet data
+/// when it is large or mixes text and numbers.
+fn matrix(node: &Node, items: &[&Node], names: &Names, locals: &[String]) -> Option<String> {
+    let rows = node.attr("rows").parse::<usize>().ok()?;
+    let cols = node.attr("cols").parse::<usize>().ok()?;
+    let result = if names.in_program {
+        if rows.checked_mul(cols)? != items.len() || items.is_empty() {
+            return None;
+        }
+        format!("worksheetCells({rows}, {cols}, {})", expressions(items, names, locals)?.join(", "))
+    } else {
+        if cols == 0 || rows == 0 || rows.checked_mul(cols)? != items.len() || items.len() > 10_000 {
+            return None;
+        }
+        if items.len() > 4096 || (items.iter().any(|cell| cell.name == "str") && items.iter().any(|cell| cell.name == "real")) {
+            return worksheet_data(rows, cols, items.iter().copied());
+        }
+        let items = expressions(items, names, locals)?;
+        if rows == 1 && cols > 1 {
+            return Some(format!("transpose([{}])", items.join("; ")));
+        }
+        let rows: Vec<_> = items.chunks(cols).map(|row| row.join(", ")).collect();
+        format!("[{}]", rows.join("; "))
+    };
+    (result.len() <= 16 * 1024).then_some(result)
+}
+
+/// A program of one `if` and its `otherwise` as a conditional; when both sides assign, they must
+/// assign the same name.
+fn two_way_program(branch: &Node, fallback: &Node, names: &Names, locals: &[String]) -> Option<String> {
+    let [test, yes] = branch.math().collect::<Vec<_>>().try_into().ok()?;
+    let [no] = fallback.math().collect::<Vec<_>>().try_into().ok()?;
+    let (yes, no) = if yes.name == "localDefine" && no.name == "localDefine" {
+        let [yes_name, yes] = yes.math().collect::<Vec<_>>().try_into().ok()?;
+        let [no_name, no] = no.math().collect::<Vec<_>>().try_into().ok()?;
+        if yes_name.name != "id" || no_name.name != "id" || identifier(yes_name)? != identifier(no_name)? {
+            return None;
+        }
+        (yes, no)
+    } else {
+        (yes, no)
+    };
+    Some(format!("if({}, {}, {})", expr(test, names, locals)?, expr(yes, names, locals)?, expr(no, names, locals)?))
 }
 
 fn is_legacy_zero(node: &Node, names: &Names, locals: &[String]) -> bool {
@@ -1349,32 +1368,9 @@ fn apply_presentation(worksheet: &Node, doc: &mut Document) -> Option<&'static s
     Some(id)
 }
 
-fn import_worksheet(worksheet: Node, page: Option<&SectionProps>, load: &LinkLoader<'_>) -> Result<Document, String> {
-    let regions = worksheet.child(1, "regions").ok_or("Mathcad worksheet has no regions")?;
-    let mut doc = Document::default();
-    doc.body.clear();
-    if let Some(page) = page {
-        doc.last_section = page.clone();
-    }
-    let equation_style = apply_presentation(&worksheet, &mut doc);
-    let right_margin = page_model(&worksheet)
-        .filter(|model| matches!(model.attr("print-single-page-width"), "true" | "1"))
-        .map(|_| f64::from(doc.last_section.text_width()));
-    let mut ordered = Vec::new();
-    collect_regions(regions, false, right_margin, &mut ordered);
-    let has_appendix = ordered.iter().any(|(_, region, hidden)| *hidden && region.child(1, "pageBreak").is_none());
-    let snapshots = component_snapshots(&ordered);
-    let mut names = Names::default();
-    let mut needs_alias = Vec::new();
-    names.reserve(regions, &mut needs_alias);
-    names.normalize_aliases(needs_alias);
-    for (_, region, _) in &ordered {
-        if let Some(outputs) = region.child(1, "component").and_then(|component| component.child(1, "outputs")) {
-            for output in outputs.math().filter(|node| node.name == "id") {
-                names.reserve_component_output(output);
-            }
-        }
-    }
+/// The worksheet's calculation settings: where indexes count from, its unit system and how it
+/// shows results.
+fn calc_settings(worksheet: &Node) -> Result<CalcSettings, String> {
     let mut settings = CalcSettings::default();
     if let Some(config) = worksheet.child(1, "settings").and_then(|node| node.child(1, "calculation")) {
         if let Some(variables) = config.child(1, "builtInVariables") {
@@ -1397,11 +1393,144 @@ fn import_worksheet(worksheet: Node, page: Option<&SectionProps>, load: &LinkLoa
         .and_then(|presentation| presentation.child(1, "mathRendering"))
         .and_then(|rendering| rendering.child(1, "resultFormat"))
         .and_then(result_format);
+    Ok(settings)
+}
+
+/// Number the calculations of `blocks` in the worksheet's order, counting on from `order`.
+fn number_calculations(blocks: &mut [Arc<Block>], order: &mut u64) {
+    for block in blocks {
+        if let Block::Para(paragraph) = Arc::make_mut(block) {
+            for object in &mut paragraph.objects {
+                if let InlineObject::Equation { calc: Some(calc), .. } = object {
+                    *order += 1;
+                    calc.worksheet_order = Some(*order);
+                }
+            }
+        }
+    }
+}
+
+/// The open solve block: the body block of its `Given`, that region and the regions' container.
+type OpenSolve<'a> = Option<(usize, &'a Node, &'a Node)>;
+
+/// What importing a math region reads and changes.
+struct MathImport<'c, 'a> {
+    doc: &'c mut Document,
+    names: &'c mut Names,
+    given: &'c mut OpenSolve<'a>,
+    binary: &'c HashMap<&'a str, &'a Node>,
+    equation_style: Option<&'static str>,
+}
+
+impl<'a> MathImport<'_, 'a> {
+    /// The paragraph for the math region `region` (the `index`-th of the worksheet, in `container`).
+    fn region(&mut self, math: &Node, index: usize, region: &'a Node, container: &'a Node) -> Result<Paragraph, String> {
+        if let Some(origin) = origin_definition(math) {
+            self.names.source_origin = origin;
+        }
+        if math.attr("disable-calc") == "true" {
+            return match static_equation(math, true) {
+                Some(object) => self.equation(object),
+                None => Ok(note(region, "disabled calculation")),
+            };
+        }
+        let parsed = math.math().next().and_then(|root| calculation(root, self.names, true)).and_then(|source| {
+            let stmt = wordcraft_calc::parse(&source).ok()?;
+            Some((source, stmt))
+        });
+        let Some((source, stmt)) = parsed else {
+            if let Some((block, start, _)) = self.given.take()
+                && let Some(slot) = self.doc.body.get_mut(block)
+            {
+                *slot = Block::Para(note(start, "solve block with an unsupported expression")).into();
+            }
+            let saved = if relation_chain(math) { saved_region(self.doc, region, self.binary, "symbolic derivation")? } else { None };
+            return Ok(saved.unwrap_or_else(|| unsupported_calculation(region, math)));
+        };
+        let object = if self.given.is_none()
+            && let Stmt::Constraint { lhs, rhs } = stmt
+        {
+            let (linear, mut math) = wordcraft_calc::render::standalone_equality(lhs, rhs);
+            math.jc = wordcraft_doc::math::MathJc::Left;
+            InlineObject::Equation { linear, display: true, math, calc: None }
+        } else {
+            self.live(math, source, &stmt, index, region, container)
+        };
+        self.equation(object)
+    }
+
+    /// A live calculation for `stmt`, which opens or closes a solve block as it says.
+    fn live(&mut self, math: &Node, source: String, stmt: &Stmt, index: usize, region: &'a Node, container: &'a Node) -> InlineObject {
+        if matches!(stmt, Stmt::Given) {
+            *self.given = Some((self.doc.body.len(), region, container));
+        } else if closes_solve(stmt) {
+            *self.given = None;
+        }
+        let result_format = math.child(1, "resultFormat").and_then(result_format);
+        let id = index as u64 + 1;
+        if matches!(stmt, Stmt::Eval { .. })
+            && let Some(value) = saved_scalar(math)
+        {
+            self.doc.worksheet_saved_results.insert(id, value);
+        }
+        let calc =
+            CalcRegion { result_format, worksheet_order: None, id, source, unit: None, precision: None, numbered: false, state: CalcState::Fresh };
+        let math = wordcraft_doc::math::Math { jc: wordcraft_doc::math::MathJc::Left, ..Default::default() };
+        InlineObject::Equation { linear: String::new(), display: true, math, calc: Some(Box::new(calc)) }
+    }
+
+    /// A paragraph of the equations' style holding `object`.
+    fn equation(&self, object: InlineObject) -> Result<Paragraph, String> {
+        let mut paragraph = Paragraph::new();
+        paragraph.props.style = self.equation_style.map(str::to_owned);
+        paragraph.insert_object(0, object, &Default::default()).map_err(|error| error.to_string())?;
+        Ok(paragraph)
+    }
+}
+
+/// The index origin a live `ORIGIN := 0` or `ORIGIN := 1` in `math` sets.
+fn origin_definition(math: &Node) -> Option<u8> {
+    if math.attr("disable-calc") == "true" {
+        return None;
+    }
+    let definition = math.child(2, "define").or_else(|| math.child(2, "globalDefine"))?;
+    let [name, value] = definition.math().collect::<Vec<_>>().try_into().ok()?;
+    (name.name == "id" && name.text.trim() == "ORIGIN" && value.name == "real")
+        .then(|| value.text.trim().parse::<u8>().ok().filter(|origin| *origin <= 1))?
+}
+
+fn import_worksheet(worksheet: Node, page: Option<&SectionProps>, load: &LinkLoader<'_>) -> Result<Document, String> {
+    let regions = worksheet.child(1, "regions").ok_or("Mathcad worksheet has no regions")?;
+    let mut doc = Document::default();
+    doc.body.clear();
+    if let Some(page) = page {
+        doc.last_section = page.clone();
+    }
+    let equation_style = apply_presentation(&worksheet, &mut doc);
+    let right_margin = page_model(&worksheet)
+        .filter(|model| matches!(model.attr("print-single-page-width"), "true" | "1"))
+        .map(|_| f64::from(doc.last_section.text_width()));
+    let mut ordered = Vec::new();
+    collect_regions(regions, false, right_margin, &mut ordered);
+    let has_appendix = ordered.iter().any(|(_, region, hidden)| *hidden && region.child(1, "pageBreak").is_none());
+    let snapshots = component_snapshots(&ordered);
+    let mut names = Names::default();
+    let mut needs_alias = Vec::new();
+    names.reserve(regions, &mut needs_alias);
+    names.normalize_aliases(needs_alias);
+    for output in ordered
+        .iter()
+        .filter_map(|(_, region, _)| region.child(1, "component")?.child(1, "outputs"))
+        .flat_map(|outputs| outputs.math().filter(|node| node.name == "id"))
+    {
+        names.reserve_component_output(output);
+    }
+    let settings = calc_settings(&worksheet)?;
     names.origin = settings.origin;
     names.source_origin = settings.origin;
     doc.calc_settings = Some(settings);
     doc.worksheet_imported = true;
-    let mut given = None;
+    let mut given: OpenSolve<'_> = None;
     let styles = layout::TextStyles::new(&worksheet);
     let binary: HashMap<_, _> = worksheet
         .child(1, "binaryContent")
@@ -1433,77 +1562,8 @@ fn import_worksheet(worksheet: Node, page: Option<&SectionProps>, load: &LinkLoa
         }
         let start = doc.body.len();
         if let Some(math) = region.child(1, "math") {
-            if math.attr("disable-calc") != "true"
-                && let Some(definition) = math.child(2, "define").or_else(|| math.child(2, "globalDefine"))
-                && let [name, value] = definition.math().collect::<Vec<_>>().as_slice()
-                && name.name == "id"
-                && name.text.trim() == "ORIGIN"
-                && value.name == "real"
-                && let Some(origin) = value.text.trim().parse::<u8>().ok().filter(|origin| *origin <= 1)
-            {
-                names.source_origin = origin;
-            }
-            let paragraph = if math.attr("disable-calc") == "true" {
-                if let Some(object) = static_equation(math, true) {
-                    let mut paragraph = Paragraph::new();
-                    paragraph.props.style = equation_style.map(str::to_owned);
-                    paragraph.insert_object(0, object, &Default::default()).map_err(|error| error.to_string())?;
-                    paragraph
-                } else {
-                    note(region, "disabled calculation")
-                }
-            } else if let Some((source, stmt)) = math.math().next().and_then(|root| calculation(root, &mut names, true)).and_then(|source| {
-                let stmt = wordcraft_calc::parse(&source).ok()?;
-                Some((source, stmt))
-            }) {
-                let object = if given.is_none()
-                    && let Stmt::Constraint { lhs, rhs } = stmt
-                {
-                    let (linear, mut math) = wordcraft_calc::render::standalone_equality(lhs, rhs);
-                    math.jc = wordcraft_doc::math::MathJc::Left;
-                    InlineObject::Equation { linear, display: true, math, calc: None }
-                } else {
-                    if matches!(stmt, Stmt::Given) {
-                        given = Some((doc.body.len(), region, container));
-                    } else if closes_solve(&stmt) {
-                        given = None;
-                    }
-                    let result_format = math.child(1, "resultFormat").and_then(result_format);
-                    let id = index as u64 + 1;
-                    if matches!(&stmt, Stmt::Eval { .. })
-                        && let Some(value) = saved_scalar(math)
-                    {
-                        doc.worksheet_saved_results.insert(id, value);
-                    }
-                    let calc = CalcRegion {
-                        result_format,
-                        worksheet_order: None,
-                        id,
-                        source,
-                        unit: None,
-                        precision: None,
-                        numbered: false,
-                        state: CalcState::Fresh,
-                    };
-                    let math = wordcraft_doc::math::Math { jc: wordcraft_doc::math::MathJc::Left, ..Default::default() };
-                    InlineObject::Equation { linear: String::new(), display: true, math, calc: Some(Box::new(calc)) }
-                };
-                let mut paragraph = Paragraph::new();
-                paragraph.props.style = equation_style.map(str::to_owned);
-                paragraph.insert_object(0, object, &Default::default()).map_err(|error| error.to_string())?;
-                paragraph
-            } else {
-                if let Some((block, start, _)) = given.take()
-                    && let Some(slot) = doc.body.get_mut(block)
-                {
-                    *slot = Block::Para(note(start, "solve block with an unsupported expression")).into();
-                }
-                if relation_chain(math) {
-                    saved_region(&mut doc, region, &binary, "symbolic derivation")?.unwrap_or_else(|| unsupported_calculation(region, math))
-                } else {
-                    unsupported_calculation(region, math)
-                }
-            };
+            let mut import = MathImport { doc: &mut doc, names: &mut names, given: &mut given, binary: &binary, equation_style };
+            let paragraph = import.region(math, index, region, container)?;
             doc.body.push(Block::Para(paragraph).into());
         } else if let Some(component) = region.child(1, "component") {
             let linked = links::relative_link(component, &binary);
@@ -1544,16 +1604,7 @@ fn import_worksheet(worksheet: Node, page: Option<&SectionProps>, load: &LinkLoa
         if start < doc.body.len() {
             let blocks = start..doc.body.len();
             if has_appendix {
-                for block in &mut doc.body[blocks.clone()] {
-                    if let Block::Para(paragraph) = Arc::make_mut(block) {
-                        for object in &mut paragraph.objects {
-                            if let InlineObject::Equation { calc: Some(calc), .. } = object {
-                                worksheet_order += 1;
-                                calc.worksheet_order = Some(worksheet_order);
-                            }
-                        }
-                    }
-                }
+                number_calculations(&mut doc.body[blocks.clone()], &mut worksheet_order);
             }
             if hidden {
                 appendix.extend(blocks);
