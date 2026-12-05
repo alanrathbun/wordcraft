@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
-use wordcraft_doc::props::{Align, Border, Borders, CharProps, TableProps, VAlign};
-use wordcraft_doc::{Block, Blocks, Cell, Paragraph, Row, Table};
+use wordcraft_doc::props::{Align, Border, Borders, CharProps, TabAlign, TabStop, TableProps, VAlign};
+use wordcraft_doc::styles::StyleSheet;
+use wordcraft_doc::{Block, Blocks, Cell, InlineObject, Paragraph, Row, Table};
 
 use super::{Node, position};
 
@@ -247,7 +248,111 @@ fn table(blocks: &Blocks, rows: &[Vec<Positioned<'_>>], edges: &BTreeSet<u32>, p
     })
 }
 
-pub(super) fn arrange(blocks: &Blocks, placed: &[Placed<'_>], page_width: f32) -> Blocks {
+/// `paragraph` as a part of a paragraph of style `to`: when its own style is another, its text takes
+/// the font and size it has now as its own, so it reads the same under `to`.
+fn restyled(paragraph: &Paragraph, to: Option<&str>, styles: &StyleSheet) -> Option<Paragraph> {
+    let mut paragraph = paragraph.clone();
+    let own = paragraph.props.style.take();
+    if own.as_deref() != to {
+        paragraph
+            .format(0, paragraph.len(), &|props| {
+                let now = styles.resolve_char(own.as_deref(), props);
+                props.font.get_or_insert(now.font);
+                props.size.get_or_insert(now.size);
+            })
+            .ok()?;
+    }
+    paragraph.props.style = to.map(str::to_owned);
+    Some(paragraph)
+}
+
+/// A tenth of an inch, in points: tab stops and indents sit on tenths, so the ruler and the
+/// Tabs dialog show 3.1", not 3.068".
+pub(super) const TENTH: f32 = 7.2;
+
+fn tenths(points: f32) -> f32 {
+    (points / TENTH).round() * TENTH
+}
+
+/// The rows as paragraphs, a row a paragraph with a tab stop where each region after the first
+/// starts: the regions sit side by side as in a table, with nothing hidden to resize. An equation
+/// wider than its place pushes the text after it to the next stop instead of wrapping. Text in
+/// the row's last region wraps under itself (a hanging indent), and its further paragraphs follow
+/// at that indent.
+///
+/// One paragraph has one style: the row takes the style its regions' paragraphs have (the
+/// equations' style, which carries their size through a save), and a paragraph of no style keeps
+/// its look as direct formatting ([`restyled`]). Stops and indents sit on tenths of an inch.
+///
+/// None when a row can't be one paragraph: a region before the last has more than one paragraph
+/// or a table, the row starts with centred or right-aligned text, or its paragraphs have two
+/// different styles.
+fn tabbed(blocks: &Blocks, rows: &[Vec<Positioned<'_>>], page_width: f32, styles: &StyleSheet) -> Option<Blocks> {
+    let end = rows.iter().filter_map(|row| row.last()).map(|cell| cell.bounds.right).max()? as f32;
+    let scale = (page_width / end).min(1.0);
+    let mut out = Blocks::new();
+    for row in rows {
+        let (first, rest) = row.split_first()?;
+        let mut named = row
+            .iter()
+            .filter_map(|cell| blocks.get(cell.placement.blocks.clone()))
+            .flatten()
+            .filter_map(|block| block.as_para()?.props.style.as_deref());
+        let style = named.next();
+        if named.any(|other| Some(other) != style) {
+            return None;
+        }
+        let [opening] = blocks.get(first.placement.blocks.clone())? else { return None };
+        let mut line = restyled(opening.as_para()?, style, styles)?;
+        if matches!(line.props.align, Some(Align::Right | Align::Center)) {
+            return None;
+        }
+        let start = tenths(first.bounds.left as f32 * scale);
+        let mut stops = Vec::new();
+        let mut hang = start;
+        let mut after = Vec::new();
+        for (index, cell) in rest.iter().enumerate() {
+            let (head, more) = blocks.get(cell.placement.blocks.clone())?.split_first()?;
+            let head = restyled(head.as_para()?, style, styles)?;
+            let last = index + 1 == rest.len();
+            if !last && !more.is_empty() {
+                return None;
+            }
+            let (pos, align) = match head.props.align {
+                Some(Align::Right) => (cell.bounds.right as f32, TabAlign::Right),
+                Some(Align::Center) => ((cell.bounds.left + cell.bounds.right) as f32 / 2.0, TabAlign::Center),
+                _ => (cell.bounds.left as f32, TabAlign::Left),
+            };
+            let pos = tenths(pos * scale);
+            stops.push(TabStop { pos, align, leader: Default::default() });
+            if last && align == TabAlign::Left && cell.placement.region.child(1, "text").is_some() {
+                hang = pos;
+            }
+            line.insert_text(line.len(), "\t", &CharProps::default()).ok()?;
+            line.append(head);
+            for block in more {
+                let mut paragraph = restyled(block.as_para()?, style, styles)?;
+                paragraph.props.indent_left = Some(pos + paragraph.props.indent_left.unwrap_or(0.0));
+                after.push(Block::Para(paragraph).into());
+            }
+        }
+        // Equations in the line, not displayed on lines of their own: a display equation takes
+        // the paragraph's whole width and its own alignment, so the tab stops wouldn't place it.
+        for object in &mut line.objects {
+            if let InlineObject::Equation { display, .. } = object {
+                *display = false;
+            }
+        }
+        line.props.indent_left = Some(hang);
+        line.props.indent_first = Some(start - hang);
+        line.props.tabs = Some(stops);
+        out.push(Block::Para(line).into());
+        out.extend(after);
+    }
+    Some(out)
+}
+
+pub(super) fn arrange(blocks: &Blocks, placed: &[Placed<'_>], page_width: f32, styles: &StyleSheet) -> Blocks {
     if !page_width.is_finite() || page_width <= 0.0 {
         return blocks.clone();
     }
@@ -300,6 +405,11 @@ pub(super) fn arrange(blocks: &Blocks, placed: &[Placed<'_>], page_width: f32) -
         }
         edges.insert(far);
         if !rows.is_empty()
+            && let Some(lines) = tabbed(blocks, &rows, page_width, styles)
+        {
+            out.extend(lines);
+            at = next;
+        } else if !rows.is_empty()
             && let Some(table) = table(blocks, &rows, &edges, page_width)
         {
             out.push(Block::Table(table).into());

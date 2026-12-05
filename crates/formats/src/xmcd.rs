@@ -1572,7 +1572,7 @@ fn import_worksheet(worksheet: Node, page: Option<&SectionProps>, load: &LinkLoa
     let mut body = Vec::new();
     let mut start = 0;
     for end in breaks.into_iter().chain(std::iter::once(placed.len())) {
-        let mut chunk = layout::arrange(&doc.body, &placed[start..end], doc.last_section.text_width());
+        let mut chunk = layout::arrange(&doc.body, &placed[start..end], doc.last_section.text_width(), &doc.styles);
         if start != 0
             && let Some(next) = chunk.first_mut()
         {

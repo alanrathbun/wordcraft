@@ -1479,11 +1479,12 @@ fn mcdx_imports_packaged_text_units_and_solve_blocks_as_editable_document() {
     assert!(session.path.is_none() && session.dirty);
     let bytes = crate::io::save_bytes("prime.docx", &session.doc).unwrap();
     let reopened = crate::io::open_bytes("prime.docx", &bytes).unwrap();
-    let Block::Table(table) = reopened.body[0].as_ref() else { panic!("expected an aligned layout table") };
-    let note = table.rows[0].cells.last().unwrap().blocks[0].as_para().unwrap();
-    assert_eq!(note.text, "Water temperature");
-    assert_eq!(note.props.align, Some(wordcraft_doc::props::Align::Right));
-    assert_eq!(note.props_of_char(0).bold, Some(true));
+    // The aligned regions are one paragraph, the right-aligned note at a right tab stop.
+    let row = reopened.body[0].as_para().expect("a row of regions set with tab stops");
+    let note = row.text.rfind('\t').expect("a tab before the note") + 1;
+    assert_eq!(&row.text[note..], "Water temperature");
+    assert!(row.props.tabs.as_ref().and_then(|stops| stops.last()).is_some_and(|stop| stop.align == wordcraft_doc::props::TabAlign::Right));
+    assert_eq!(row.props_of_char(note).bold, Some(true));
     assert_eq!(reopened.body.last().unwrap().as_para().unwrap().props.page_break_before, Some(true));
     let live: Vec<_> = objects(&reopened)
         .into_iter()
@@ -1745,132 +1746,101 @@ fn xmcd_pairs_aligned_regions_in_borderless_tables_with_live_calculations() {
     </worksheet>"#;
     let doc = crate::io::open_bytes("aligned.xmcd", worksheet).unwrap();
     assert_eq!(doc.body[0].as_para().unwrap().text, "Inputs");
-    let Block::Table(table) = doc.body[1].as_ref() else { panic!("expected a layout table") };
-    // The second row's regions start elsewhere, so it is a table of its own: no cell is merged.
-    let Block::Table(notes) = doc.body[2].as_ref() else { panic!("expected a second layout table") };
-    assert_eq!((table.rows.len(), notes.rows.len()), (1, 1));
-    assert!(table.props.borders.as_ref().is_some_and(|borders| !borders.any_visible()));
-    assert_eq!(table.rows[0].cells.len(), 3);
-    assert!(table.rows.iter().chain(&notes.rows).flat_map(|row| &row.cells).all(|cell| cell.span() == 1));
-    let measured = table.rows[0].cells.last().unwrap().blocks[0].as_para().unwrap();
-    assert_eq!(measured.text, "Measured");
-    assert_eq!(measured.props.align, Some(wordcraft_doc::props::Align::Right));
-    assert_eq!(measured.props.indent_first, Some(-12.0));
-    let second = notes.rows[0].cells.last().unwrap().blocks[0].as_para().unwrap();
-    assert_eq!(second.props.align, Some(wordcraft_doc::props::Align::Justify));
+    // Each row of regions is one paragraph, a tab between its regions: no table to resize.
+    use wordcraft_doc::props::TabAlign;
+    assert!(doc.body.iter().all(|block| block.as_para().is_some()), "no layout table");
+    let row = doc.body[1].as_para().unwrap();
+    let stops = row.props.tabs.as_deref().expect("tab stops where the regions start");
+    assert_eq!(row.text.matches('\t').count(), 2);
+    assert!(row.text.ends_with("\tMeasured"));
+    // The right-aligned note sits at a right tab stop; the stops before it are left stops in order.
+    assert_eq!(stops.iter().map(|stop| stop.align).collect::<Vec<_>>(), [TabAlign::Left, TabAlign::Right]);
+    assert!(stops.windows(2).all(|pair| pair[0].pos < pair[1].pos));
+    let notes = doc.body[2].as_para().unwrap();
+    assert_eq!(notes.text, "First note\tSecond note");
+    // The second note wraps under itself: a hanging indent at its stop.
+    let stop = notes.props.tabs.as_deref().and_then(|stops| stops.last()).expect("a stop for the second note");
+    assert_eq!(notes.props.indent_left, Some(stop.pos));
+    assert!(notes.props.indent_first.is_some_and(|first| first < 0.0));
     let bytes = crate::io::save_bytes("aligned.docx", &doc).unwrap();
     let reopened = crate::io::open_bytes("aligned.docx", &bytes).unwrap();
     assert_eq!(reopened.last_section.margin_left, 36.0);
-    let Block::Table(table) = reopened.body[1].as_ref() else { panic!("expected a layout table after reopening") };
-    assert_eq!(table.rows.len(), 1, "the two tables stay two in a .docx");
-    let equation = table.rows[0].cells[0].blocks[0].as_para().unwrap();
-    assert_eq!(reopened.styles.resolve_char(equation.props.style.as_deref(), equation.props_of_char(0)).size, 10.0);
-    let note = table.rows[0].cells.last().unwrap().blocks[0].as_para().unwrap();
-    assert_eq!(note.props_of_char(0).font.as_deref(), Some("Arial"));
-    assert_eq!(note.props_of_char(0).size, Some(10.0));
-    let regions: Vec<_> = table.rows[0]
-        .cells
-        .iter()
-        .flat_map(|cell| &cell.blocks)
-        .filter_map(|block| block.as_para())
-        .flat_map(|paragraph| &paragraph.objects)
-        .collect();
-    assert!(matches!(regions.as_slice(), [InlineObject::Equation { calc: Some(_), .. }, InlineObject::Equation { calc: Some(calc), linear, .. }]
-        if calc.state == CalcState::Fresh && linear.ends_with("=2")));
+    let row = reopened.body[1].as_para().expect("the row is a paragraph after reopening");
+    assert_eq!(row.props.tabs.as_deref().map(<[_]>::len), Some(2), "the stops stay in a .docx");
+    // The equations keep their size through the save, and the note its own font beside them.
+    assert_eq!(reopened.styles.resolve_char(row.props.style.as_deref(), row.props_of_char(0)).size, 10.0);
+    let note = row.text.rfind('\t').unwrap() + 1;
+    assert_eq!(row.props_of_char(note).font.as_deref(), Some("Arial"));
+    assert_eq!(row.props_of_char(note).size, Some(10.0));
+    let regions: Vec<_> = row.objects.iter().collect();
+    assert!(
+        matches!(regions.as_slice(), [InlineObject::Equation { calc: Some(_), display: false, .. }, InlineObject::Equation { calc: Some(calc), linear, display: false, .. }]
+        if calc.state == CalcState::Fresh && linear.ends_with("=2")),
+        "the equations are in the line, and live"
+    );
 }
 
-/// Rows of a layout table share its columns: regions set a few units apart by eye take one column
-/// edge, text that starts at the left reaches the next region, and a row whose regions start
-/// elsewhere begins a table of its own. No cell is merged or empty then, so a column edge dragged
-/// in one row is the same edge in the others.
+/// Where the text after the paragraph's last tab or line break starts, and where each line it
+/// wraps to starts, across the page.
+fn text_lines(doc: &Document, block: usize) -> (f32, Vec<f32>) {
+    let mut session = Session::new(doc.clone());
+    let layout = session.layout();
+    let paragraph = doc.body[block].as_para().unwrap();
+    let from = paragraph.text.rfind(['\t', '\n']).expect("a tab or a line break before the text") + 1;
+    let caret =
+        |off| layout.caret(&Pos { story: wordcraft_doc::StoryRef::Body, path: wordcraft_doc::Path(vec![block as u32]), off }).expect("laid out");
+    let first = caret(from);
+    let (mut top, mut wrapped) = (first.top, Vec::new());
+    for (off, _) in paragraph.text.char_indices().filter(|(off, _)| *off > from) {
+        let at = caret(off);
+        if at.top > top + 2.0 {
+            top = at.top;
+            wrapped.push(at.x);
+        }
+    }
+    (first.x, wrapped)
+}
+
+/// A worksheet's rows of side-by-side regions are paragraphs with tab stops. The text beside an
+/// equation wraps under its own first line, also when we draw the equation wider than the
+/// worksheet did (the stop and the hanging indent move past it) and after a save to .docx; beside
+/// an equation that leaves it little room it starts on the line below.
 #[test]
-fn xmcd_layout_table_rows_share_columns() {
-    let tables = |rows: &str| {
-        let worksheet = format!(
-            r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
-            <regions>{rows}</regions></worksheet>"#
-        );
-        let doc = crate::io::open_bytes("columns.xmcd", worksheet.as_bytes()).unwrap();
-        let tables: Vec<_> = doc
-            .body
-            .iter()
-            .filter_map(|block| match block.as_ref() {
-                Block::Table(table) => Some(table.clone()),
-                Block::Para(_) => None,
-            })
-            .collect();
-        tables
+fn xmcd_rows_keep_their_text_aligned_beside_equations() {
+    let sum = |terms: usize| {
+        (1..terms).fold("<m:real>1111111</m:real>".to_owned(), |sum, _| format!("<m:apply><m:plus/>{sum}<m:real>1111111</m:real></m:apply>"))
     };
-    let unmerged = |table: &wordcraft_doc::Table| table.rows.iter().flat_map(|row| &row.cells).all(|cell| cell.span() == 1);
-    let right_edge = |table: &wordcraft_doc::Table| table.props.indent.unwrap_or(0.0) + table.grid.iter().sum::<f32>();
-    let near = tables(
-        r#"<region left="0" width="50" align-y="42"><math><m:define><m:id>flow</m:id><m:real>2</m:real></m:define></math></region>
-        <region left="150" width="150" align-y="42"><text><p>Measured</p></text></region>
-        <region left="2" width="120" align-y="72"><text><p>First note</p></text></region>
-        <region left="148" width="90" align-y="72"><text><p>Second note</p></text></region>"#,
-    );
-    let [near] = near.as_slice() else { panic!("regions a few units apart share one table, got {}", near.len()) };
-    assert_eq!(near.rows.len(), 2);
-    assert!(near.rows.iter().all(|row| row.cells.len() == 2), "a cell a region: no filler between them or after the shorter row");
-    assert!(unmerged(near));
-    // Regions that start far from the row above's are a second table, not merged cells in the first.
-    let far = tables(
-        r#"<region left="0" width="50" align-y="42"><math><m:define><m:id>flow</m:id><m:real>2</m:real></m:define></math></region>
-        <region left="150" width="150" align-y="42"><text><p>Measured</p></text></region>
-        <region left="0" width="60" align-y="72"><text><p>First note</p></text></region>
-        <region left="100" width="150" align-y="72"><text><p>Second note</p></text></region>"#,
-    );
-    assert_eq!(far.len(), 2);
-    assert!(far.iter().all(unmerged));
-    // Right-aligned text keeps its own right edge, so the gap after it stays an empty cell.
-    let right = tables(
-        r#"<region left="0" width="100" align-y="42"><text><p text-align="right">Total</p></text></region>
-        <region left="150" width="150" align-y="42"><text><p>Measured</p></text></region>"#,
-    );
-    assert_eq!(right[0].rows[0].cells.len(), 3, "the text, the gap, the next text");
-    // A table whose rows end in text that starts at the left reaches past the regions to the right
-    // margin, so a line the worksheet's fonts fitted has room in ours; one that ends in
-    // right-aligned text stays as drawn, or that text would move.
-    assert!(right_edge(near) > 300.0, "wider than the regions drew");
-    let drawn = tables(
-        r#"<region left="0" width="100" align-y="42"><text><p>Total</p></text></region>
-        <region left="150" width="150" align-y="42"><text><p text-align="right">Measured</p></text></region>"#,
-    );
-    assert!(right_edge(&drawn[0]) <= 300.0, "right-aligned text keeps the table's edge");
-}
-
-/// An equation the worksheet drew in a narrow region gets a column as wide as we draw it, so it
-/// stays on one line; the table still ends at the margin, and the table after it takes the same
-/// column width, so the text beside the equations lines up.
-#[test]
-fn xmcd_equation_columns_fit_their_equations() {
-    let worksheet = br#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+    let note = "The length of the pipe in the system, measured along its centre line from the first flange to the last one";
+    let worksheet = format!(
+        r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
         <regions>
-            <region left="0" width="40" align-y="20"><math><m:define><m:id>total_length_of_pipe</m:id>
-                <m:apply><m:plus/><m:apply><m:plus/><m:real>1111111</m:real><m:real>2222222</m:real></m:apply><m:real>3333333</m:real></m:apply>
-            </m:define></math></region>
-            <region left="60" width="200" align-y="20"><text><p>The length of the pipe in the system</p></text></region>
-            <region left="0" width="30" align-y="50"><math><m:define><m:id>k</m:id><m:real>2</m:real></m:define></math></region>
-            <region left="120" width="200" align-y="50"><text><p>A factor</p></text></region>
+            <region left="0" width="30" align-y="20"><math><m:define><m:id>k</m:id><m:real>2</m:real></m:define></math></region>
+            <region left="150" width="200" align-y="20"><text><p>{note}</p></text></region>
+            <region left="0" width="40" align-y="50"><math><m:define><m:id>long</m:id>{}</m:define></math></region>
+            <region left="150" width="200" align-y="50"><text><p>{note}</p></text></region>
+            <region left="0" width="40" align-y="80"><math><m:define><m:id>longest</m:id>{}</m:define></math></region>
+            <region left="150" width="200" align-y="80"><text><p>{note}</p></text></region>
         </regions>
-    </worksheet>"#;
-    let doc = crate::io::open_bytes("fit.xmcd", worksheet).unwrap();
-    let tables: Vec<_> = doc
-        .body
-        .iter()
-        .filter_map(|block| match block.as_ref() {
-            Block::Table(table) => Some(table),
-            Block::Para(_) => None,
-        })
-        .collect();
-    let [long, short] = tables.as_slice() else { panic!("two layout tables, got {}", tables.len()) };
-    let need = wordcraft_layout::measure_table_columns(&doc, long)[0].1;
-    assert!(need > 60.0, "the equation is wider than the worksheet's region");
-    assert!(long.grid[0] >= need, "the equation's column fits it on one line");
-    assert_eq!(short.grid[0], long.grid[0], "the next table's text starts where this one's does");
-    for table in [long, short] {
-        let end = table.props.indent.unwrap_or(0.0) + table.grid.iter().sum::<f32>();
-        assert!((end - doc.last_section.text_width()).abs() < 1.0, "the table still ends at the right margin");
+    </worksheet>"#,
+        sum(2),
+        sum(9)
+    );
+    let doc = crate::io::open_bytes("rows.xmcd", worksheet.as_bytes()).unwrap();
+    let reopened = crate::io::open_bytes("rows.docx", &crate::io::save_bytes("rows.docx", &doc).unwrap()).unwrap();
+    for doc in [&doc, &reopened] {
+        let [short, long, longest] = [0, 1, 2].map(|block| doc.body[block].as_para().expect("a row is a paragraph"));
+        let stop = |row: &wordcraft_doc::Paragraph| row.props.tabs.as_deref().and_then(|stops| stops.last()).expect("a tab stop").pos;
+        assert!(stop(long) > stop(short), "the stop moves past the wider equation");
+        for (block, row) in [short, long].into_iter().enumerate() {
+            assert_eq!(row.props.indent_left, Some(stop(row)), "the text hangs at its stop");
+            let (first, wrapped) = text_lines(doc, block);
+            assert!(!wrapped.is_empty(), "the text wraps");
+            assert!(wrapped.iter().all(|x| (x - first).abs() < 1.0), "wrapped lines start under the first: {first} and {wrapped:?}");
+        }
+        // Little room is left beside the longest equation: its text is on the next line, where the
+        // short row's text is.
+        assert!(!longest.text.contains('\t') && longest.text.contains('\n'));
+        assert!((text_lines(doc, 2).0 - text_lines(doc, 0).0).abs() < 1.0);
     }
 }
 

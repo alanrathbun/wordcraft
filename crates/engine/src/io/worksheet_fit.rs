@@ -116,3 +116,82 @@ pub(super) fn fit(doc: &mut Document) {
         start = end;
     }
 }
+
+/// A tenth of an inch, in points: the importer's tab stops and indents sit on tenths.
+const TENTH: f32 = 7.2;
+
+/// The space between an equation and the text after it, when the equation runs past the text's
+/// tab stop.
+const GAP: f32 = 12.0;
+
+/// The least share of the text width the text after an equation keeps beside it. With less, the
+/// text starts on the line below instead.
+const BESIDE: f32 = 1.0 / 3.0;
+
+/// How far from the left of the text column `paragraph`'s first line reaches up to byte `end`,
+/// laid out on one line with its tab stops.
+fn reach(doc: &Document, paragraph: &wordcraft_doc::Paragraph, end: usize) -> Option<f32> {
+    let mut lead = paragraph.clone();
+    lead.delete(end, lead.len()).ok()?;
+    // The first line's start as the left indent, so the measure is from the column's left edge.
+    lead.props.indent_left = Some(lead.props.indent_left.unwrap_or(0.0) + lead.props.indent_first.unwrap_or(0.0));
+    lead.props.indent_first = None;
+    lead.props.indent_right = None;
+    let mut table = Table::new(1, 1, doc.last_section.text_width());
+    table.props.cell_margins = Some([0.0; 4]);
+    table.rows.first_mut()?.cells.first_mut()?.blocks = vec![Arc::new(Block::Para(lead))];
+    wordcraft_layout::measure_table_columns(doc, &table).first().map(|need| need.1)
+}
+
+/// Give the text of a worksheet row room after an equation that runs past the text's tab stop.
+///
+/// The importer sets a row of regions as one paragraph: the equation, a tab, then the text, which
+/// wraps under itself at the tab stop. An equation we draw wider than the worksheet did reaches
+/// past that stop, so the text would jump to the next default stop and wrap back under the old
+/// one. The stop and the hanging indent move to just past the equation; when that would leave the
+/// text less than [`BESIDE`] of the width, the text starts on the line below at its old place.
+/// The moved stop sits on a tenth of an inch, as the importer's stops do, and the paragraphs that
+/// continue the text below the row move with it.
+pub(super) fn fit_rows(doc: &mut Document) {
+    let text_width = doc.last_section.text_width();
+    for at in 0..doc.body.len() {
+        let Some(paragraph) = doc.body[at].as_para() else { continue };
+        let (Some(stop), Some(hang)) = (paragraph.props.tabs.as_ref().and_then(|tabs| tabs.last()), paragraph.props.indent_left) else { continue };
+        let Some(tab) = paragraph.text.rfind('\t') else { continue };
+        // Only rows whose text hangs at their last stop: the importer's rows that end in text.
+        let hangs = stop.align == wordcraft_doc::props::TabAlign::Left && (stop.pos - hang).abs() < 0.5;
+        if !hangs {
+            continue;
+        }
+        let Some(end) = reach(doc, paragraph, tab) else { continue };
+        if end + GAP <= hang {
+            continue;
+        }
+        let start = hang + paragraph.props.indent_first.unwrap_or(0.0);
+        let moved = ((end + GAP) / TENTH).ceil() * TENTH;
+        let Some(Block::Para(paragraph)) = doc.body.get_mut(at).map(Arc::make_mut) else { continue };
+        if text_width - moved >= text_width * BESIDE {
+            if let Some(stop) = paragraph.props.tabs.as_mut().and_then(|tabs| tabs.last_mut()) {
+                stop.pos = moved;
+            }
+            paragraph.props.indent_left = Some(moved);
+            paragraph.props.indent_first = Some(start - moved);
+            paragraph.touch();
+            // The further paragraphs of the row's text sit at the old indent, with no stops of their own.
+            for block in doc.body.iter_mut().skip(at + 1) {
+                let follows = block
+                    .as_para()
+                    .is_some_and(|next| next.props.tabs.is_none() && next.props.indent_left.is_some_and(|left| (left - hang).abs() < 0.5));
+                let Some(Block::Para(next)) = follows.then(|| Arc::make_mut(block)) else { break };
+                next.props.indent_left = Some(moved);
+                next.touch();
+            }
+            continue;
+        } else {
+            let props = paragraph.props_at(tab).clone();
+            let broke = paragraph.delete(tab, tab + 1).is_ok() && paragraph.insert_text(tab, "\n", &props).is_ok();
+            debug_assert!(broke, "the tab is a character of the paragraph");
+        }
+        paragraph.touch();
+    }
+}
