@@ -177,7 +177,7 @@ pub(super) fn references(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             }
         });
     });
-    row.group(RibbonGroup::new("Calculation", crate::tl!("Calculation"), IconId::new("formula").into()), |ui| {
+    row.group(RibbonGroup::new("Calculation", crate::tl!("Calculation"), crate::icons::spec("formula")), |ui| {
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             for (key, label, id) in [
                 ("update", "Recalculate", "calc.recalculate"),
