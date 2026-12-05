@@ -41,7 +41,7 @@ wordcraft-proof = { package = "craft-proof", git = "https://github.com/storytold
 craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "ad10c35ae545f0fb816364381a1a8154012b2359", version = "=0.1.0" }
 craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "ad10c35ae545f0fb816364381a1a8154012b2359", version = "=0.1.0" }
 craft-ssip = { git = "https://github.com/storytold/craft-libs", rev = "ad10c35ae545f0fb816364381a1a8154012b2359", version = "=0.1.0" }
-craft-units = { git = "https://github.com/alanrathbun/craft-libs", rev = "05f58ac578b362499782c9768a295ee1b7ebb739", version = "=0.1.0" }
+craft-units = { git = "https://github.com/alanrathbun/craft-libs", rev = "817d1a51e7bf2f8e0bc8a6c63a9ff283b56d59a9", version = "=0.1.0" }
 wordcraft-engine = { path = "crates/engine" }
 wordcraft-mcp = { path = "crates/mcp" }
 wordcraft-zotero = { path = "crates/zotero" }
