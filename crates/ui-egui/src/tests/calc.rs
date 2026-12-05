@@ -128,7 +128,7 @@ fn timed(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
-            crate::test_harness::driver_logic(&ctx, app);
+            crate::test_harness::logic(&ctx, app);
             app.ui(ui);
         },
         a,
@@ -188,7 +188,7 @@ fn duplicate_name_prompts_for_rename() {
     assert!(h.query_by_label("New name").is_some(), "the New name field is drawn");
     assert!(h.query_by_label("Go to existing").is_some(), "a duplicate can be gone to");
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Rename").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     assert!(h.state().calc_dialog.is_none(), "Rename commits");
     assert_eq!(sources(h.state()), ["P := 1500 lbf", "P_1 := 2 lbf"]);
 }
@@ -211,7 +211,7 @@ fn a_name_of_several_prompts_for_rename() {
     assert!(prompt.message.starts_with("P is already defined on page 1"), "{}", prompt.message);
     assert_eq!(sources(h.state()), ["P := 1500 lbf"], "nothing inserted under the clashing name");
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Rename").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     assert!(h.state().calc_dialog.is_none(), "Rename commits");
     assert_eq!(sources(h.state()), ["P := 1500 lbf", "[q; P_1] := [1; 2]"]);
 }
@@ -230,7 +230,7 @@ fn unit_name_prompts_for_rename() {
     assert!(h.query_by_label("Go to existing").is_none(), "only a duplicate has one to go to");
     // Cancel goes back to the box with the source as typed.
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     let b = calc_box(h.state()).expect("back in the box");
     assert!(b.prompt.is_none());
     assert_eq!(calc_ui::stored_source(&b.source), "A := 2 in^2");
@@ -246,18 +246,18 @@ fn options_dialog_sets_settings() {
     assert!(a.session.doc.calc_settings.is_none(), "opening the dialog changes nothing");
     let mut h = ready(a);
     h.get_by_label("SI (metric)").click();
-    h.run_steps(2);
+    crate::test_harness::frames(&mut h, 2);
     h.get_by_label("Recalculate manually").click();
-    h.run_steps(2);
+    crate::test_harness::frames(&mut h, 2);
     h.get_by_label("Gram (SI): gravity is g_0").click();
-    h.run_steps(2);
+    crate::test_harness::frames(&mut h, 2);
     if let Some(d) = h.state_mut().calc_dialog.as_mut()
         && let CalcDialog::Options(f) = d
     {
         f.precision = 5;
     }
     h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     assert!(h.state().calc_dialog.is_none());
     let s = h.state().session.doc.calc_settings.clone().expect("settings set");
     assert_eq!((s.system, s.precision, s.manual), (UnitSystem::Si, 5, true));
@@ -382,10 +382,10 @@ fn calc_box_shows_logic_marks_only_when_drawable() {
     }
     type_text(&mut h, "b < 2");
     h.get_by_label("Insert Symbol").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     let label = if drawable { or.to_string() } else { "or".to_string() };
     h.get_by_label(&label).click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     let source = calc_box(h.state()).expect("open").source;
     assert_eq!(source.contains(or), drawable, "{source}");
     assert!(drawable || source.ends_with("b < 2 or "), "{source}");
@@ -430,7 +430,7 @@ fn calc_edited_outside_bar_resolves_the_region() {
     assert!(calc_ui::bar_target(&a).is_some(), "the caret is on an edited region");
     let mut h = ready(a);
     h.get_by_label("Restore from calculation").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     let r = regions(h.state());
     assert_eq!(r[0].1.state, CalcState::Fresh, "restored from its source");
     assert_eq!(r[1].1.state, CalcState::EditedOutside, "the other is left alone");
@@ -438,7 +438,7 @@ fn calc_edited_outside_bar_resolves_the_region() {
     h.state_mut().session.sel = wordcraft_engine::Selection::caret(second);
     h.run_steps(3);
     h.get_by_label("Keep Word's equation").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     let r = regions(h.state());
     assert_eq!(r.len(), 1, "kept as a plain equation, no longer a calculation");
 }
@@ -516,7 +516,7 @@ fn calc_go_to_existing_finds_a_definition_in_a_table() {
     enter(&mut h);
     assert_eq!(calc_box(h.state()).and_then(|b| b.prompt).and_then(|p| p.existing), Some(region.id));
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Go to existing").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     assert!(h.state().calc_dialog.is_none(), "the box closes");
     assert_eq!(h.state().session.sel.focus, owner, "the caret is at the owning region");
     assert_eq!(sources(h.state()), ["P := 1500 lbf"]);
@@ -622,7 +622,7 @@ fn right_clicking_a_calculation_offers_its_number() {
     }
     h.run_steps(3);
     h.get_by_label_contains("Add Equation Number").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     assert!(regions(h.state())[0].1.numbered, "the menu numbered the calculation");
 }
 
@@ -683,9 +683,9 @@ fn insert_symbol_menu_works_in_the_box() {
     type_text(&mut h, "_b := 2 kg·");
     h.run_steps(2);
     h.get_by_label("Insert Symbol").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     h.get_by_label("g_0").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     let source = calc_box(h.state()).expect("open").source;
     assert!(source.ends_with("2 kg·g_0"), "{source}");
     enter(&mut h);
@@ -732,7 +732,9 @@ fn right_click(h: &mut egui_kittest::Harness<'static, WordApp>, at: &Pos) {
         h.event(Event::PointerButton { pos: point, button: PointerButton::Secondary, pressed, modifiers: Default::default() });
         h.step();
     }
-    h.run_steps(3);
+    // With the app's frame input, as the click's frame has it: the rows a command's state shows or
+    // hides are then the same rows in both.
+    crate::test_harness::frames(h, 3);
 }
 
 /// The open context menu's item whose name starts `label` (the name carries its shortcut too).
@@ -753,12 +755,12 @@ fn table_menu_marks_calculation_data() {
     right_click(&mut h, &cell_pos(t, 1, 0));
     assert!(menu_item(&h, "Stop Using as Calculation Data").is_none());
     menu_item(&h, "Use as Calculation Data").expect("the table's menu offers it").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     assert!(table_calc(h.state(), t).is_some(), "the menu marked the table");
     right_click(&mut h, &cell_pos(t, 1, 1));
     assert!(menu_item(&h, "Use as Calculation Data").is_none(), "a marked table isn't offered marking again");
     menu_item(&h, "Stop Using as Calculation Data").expect("a marked table's menu offers it").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     assert!(table_calc(h.state(), t).is_none(), "the menu unmarked the table");
     // What the menu offers, by where the caret is.
     let mut a = app();
@@ -787,7 +789,7 @@ fn options_choose_array_origin() {
     // Changing it renumbers what quoted elements show: the dialog says so.
     assert!(h.query_by_label("Changing this renumbers every index, including quoted elements.").is_some(), "the renumbering note is shown");
     h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "1").click();
-    h.run_steps(2);
+    crate::test_harness::frames(&mut h, 2);
     let params = match h.state().calc_dialog.as_ref() {
         Some(d) => match d {
             CalcDialog::Options(f) => f.params(),
@@ -797,7 +799,7 @@ fn options_choose_array_origin() {
     };
     assert_eq!(params["origin"], json!(1), "{params}");
     h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     assert!(h.state().calc_dialog.is_none());
     assert_eq!(h.state().session.doc.calc_settings.clone().map(|s| s.origin), Some(1));
     // Read back when the dialog opens again.
@@ -833,7 +835,7 @@ fn value_form(a: &WordApp) -> calc_ui::ValueForm {
 fn click_insert(h: &mut egui_kittest::Harness<'static, WordApp>) {
     let lowest = h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Insert").max_by(|a, b| a.rect().top().total_cmp(&b.rect().top()));
     lowest.expect("the form's Insert button").click();
-    h.run_steps(3);
+    crate::test_harness::frames(h, 3);
 }
 
 fn set_value_form(h: &mut egui_kittest::Harness<'static, WordApp>, change: impl FnOnce(&mut calc_ui::ValueForm)) {
@@ -901,7 +903,7 @@ fn calculated_value_takes_an_index() {
         f.index = String::new();
     });
     h.get_by_label("Element").click();
-    h.run_steps(2);
+    crate::test_harness::frames(&mut h, 2);
     type_text(&mut h, "1, 0");
     assert_eq!(value_form(h.state()).index, "1, 0", "typed into the box");
     click_insert(&mut h);
@@ -1051,13 +1053,13 @@ fn worksheet_import_review_jumps_to_the_reported_region() {
     let pos: Pos = serde_json::from_value(opened["importReview"][0]["pos"].clone()).unwrap();
     h.run_steps(3);
     h.get_by_label("Import warning: [Mathcad region 42: external component was not imported]").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     assert_eq!(h.state().session.sel.focus, pos);
     let document = h.state().session.document_id();
     h.state_mut().run("calc.importReview", json!({})).unwrap();
     h.run_steps(3);
     h.get_by_label("Import warning: [Mathcad region 42: external component was not imported]").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     assert_eq!(h.state().session.document_id(), document);
     assert_eq!(h.state().session.sel.focus, pos);
 }
@@ -1074,6 +1076,6 @@ fn worksheet_import_review_expands_a_root_errors_dependents() {
     h.run_steps(3);
     assert!(h.query_by_label(child).is_none());
     h.get_by_label("Show dependent calculations (1)").click();
-    h.run_steps(3);
+    crate::test_harness::frames(&mut h, 3);
     assert!(h.query_by_label(child).is_some());
 }

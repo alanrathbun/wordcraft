@@ -177,6 +177,7 @@ mod tests {
             ch_w: 64.0,
             ch_h: 48.0,
             children: vec![craft_wordmodel::para::GroupChild {
+                link: None,
                 x: 4.0,
                 y: 6.0,
                 obj: craft_wordmodel::para::InlineObject::Field {
@@ -204,7 +205,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        source.settings.compat_mode = 11;
+        source.settings.compat_mode = Some(11);
         let image = Arc::new(vec![0x5a; 1 << 20]);
         source.media.insert("image1.png".into(), image.clone());
 

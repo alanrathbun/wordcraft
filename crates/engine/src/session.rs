@@ -152,6 +152,8 @@ pub struct Session {
     /// The page of each calculation region, for duplicate-name messages, as last found
     /// (`crate::cmd::calc`): reused while the document, its revision and its body are the same.
     pub(crate) calc_pages: Option<crate::cmd::calc::RegionPages>,
+    /// Cached result of [`crate::cmd::format::cached_state`] and the state key it was made for.
+    pub(crate) format_state: std::sync::Mutex<Option<crate::cmd::format::StateCache>>,
     /// How many times the document's body was replaced under the same [`Self::document_id`]
     /// (`document.setText`, version restore, compare, Undo/Redo). It is the body's IME
     /// replacement epoch: a composition must not survive the swap, even when the new body has
@@ -231,6 +233,9 @@ pub struct Session {
     pub editing_lang: Option<String>,
     /// Editing inside an equation: which one and the caret in it.
     pub math: Option<MathEdit>,
+    /// The running command left the equation being edited before it ran (see [`Session::run`]),
+    /// so Left/Right don't open the equation the caret now sits next to (#4138).
+    pub(crate) math_left: bool,
     /// Equations are typed in LaTeX rather than the linear format.
     pub math_latex: bool,
     /// Text typed into equations is normal (non-math) text.
