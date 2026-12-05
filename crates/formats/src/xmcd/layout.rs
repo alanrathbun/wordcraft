@@ -119,18 +119,83 @@ fn same_row(previous: Bounds, next: Bounds) -> bool {
     next.left >= previous.left.saturating_add(12) && next.left.saturating_add(4) >= previous.right && (next.baseline - previous.baseline).abs() <= 6.0
 }
 
-fn end_of_cell(row: &[Positioned<'_>], index: usize, cell: &Positioned<'_>) -> u32 {
-    let Some(next) = row.get(index + 1) else { return cell.bounds.right };
-    if cell.placement.region.child(1, "math").is_some() { next.bounds.left } else { cell.bounds.right.min(next.bounds.left) }
+/// How close (in worksheet units) a region's edge must be to a column edge an earlier row made to
+/// take that edge. Regions placed by eye a few units apart then share one column instead of
+/// leaving a sliver column between them, which every row would have to span.
+const SNAP: u32 = 4;
+
+/// Whether the text keeps its place when its cell grows to the right: paragraphs that start at the
+/// left edge do, centred and right-aligned ones would move.
+fn starts_at_left(blocks: &[std::sync::Arc<Block>]) -> bool {
+    blocks.iter().all(|block| block.as_para().is_some_and(|p| !matches!(p.props.align, Some(Align::Right | Align::Center))))
 }
 
-fn column_edges<'a>(row: &'a [Positioned<'a>]) -> impl Iterator<Item = u32> + 'a {
-    row.iter().enumerate().flat_map(|(index, cell)| [cell.bounds.left, end_of_cell(row, index, cell)])
+/// Whether the region's cell may be wider than the region: math and text that starts at the left
+/// stay where they are in a wider cell.
+fn grows(blocks: &Blocks, cell: &Positioned<'_>) -> bool {
+    cell.placement.region.child(1, "math").is_some() || blocks.get(cell.placement.blocks.clone()).is_some_and(starts_at_left)
+}
+
+/// Where the cell of region `index` ends: at the next region for a cell that [`grows`] (no empty
+/// cell fills the gap between them), at its own right edge otherwise.
+fn end_of_cell(blocks: &Blocks, row: &[Positioned<'_>], index: usize, cell: &Positioned<'_>) -> u32 {
+    let Some(next) = row.get(index + 1) else { return cell.bounds.right };
+    if grows(blocks, cell) { next.bounds.left } else { cell.bounds.right.min(next.bounds.left) }
+}
+
+/// The column edges the row needs. The last region's right edge isn't one when its cell [`grows`]:
+/// that cell ends where the table does, so rows of different lengths don't each add a column.
+fn column_edges<'a>(blocks: &'a Blocks, row: &'a [Positioned<'a>]) -> impl Iterator<Item = u32> + 'a {
+    row.iter().enumerate().flat_map(move |(index, cell)| {
+        let end = (index + 1 < row.len() || !grows(blocks, cell)).then(|| end_of_cell(blocks, row, index, cell));
+        std::iter::once(cell.bounds.left).chain(end)
+    })
+}
+
+/// Move each edge of `row` onto the nearest of `edges` within [`SNAP`], when the region stays
+/// wider than nothing and to the right of the region before it.
+fn snap(row: &mut [Positioned<'_>], edges: &BTreeSet<u32>) {
+    let near = |at: u32| {
+        let below = edges.range(..=at).next_back().copied();
+        let above = edges.range(at..).next().copied();
+        [below, above].into_iter().flatten().filter(|edge| edge.abs_diff(at) <= SNAP).min_by_key(|edge| edge.abs_diff(at))
+    };
+    let mut floor = 0;
+    for cell in row {
+        if let Some(left) = near(cell.bounds.left).filter(|left| *left >= floor && *left < cell.bounds.right) {
+            cell.bounds.left = left;
+        }
+        if let Some(right) = near(cell.bounds.right).filter(|right| *right > cell.bounds.left) {
+            cell.bounds.right = right;
+        }
+        floor = cell.bounds.left + 1;
+    }
 }
 
 fn table(blocks: &Blocks, rows: &[Vec<Positioned<'_>>], edges: &BTreeSet<u32>, page_width: f32) -> Option<Table> {
-    let grid: Vec<_> = edges.iter().copied().collect();
+    let mut grid: Vec<_> = edges.iter().copied().collect();
     let start = *grid.first()? as f32;
+    let drawn = *grid.last()?;
+    // A row that ends in text starting at the left gets the room up to the right margin: the
+    // worksheet's region was as wide as its own fonts made the line, and ours may need more, so
+    // the line would wrap in a cell that stops where the region did. A table with centred or
+    // right-aligned text at its right edge stays as drawn: that text would move, and a column
+    // added to hold it in place is one more edge every other row spans.
+    let trailing_text = |row: &Vec<Positioned<'_>>| {
+        row.last().is_some_and(|item| {
+            item.placement.region.child(1, "text").is_some() && blocks.get(item.placement.blocks.clone()).is_some_and(starts_at_left)
+        })
+    };
+    let keeps_edge = |row: &Vec<Positioned<'_>>| {
+        row.last().is_some_and(|item| item.bounds.right == drawn && item.placement.region.child(1, "math").is_none()) && !trailing_text(row)
+    };
+    let margin = page_width.floor() as u32;
+    if margin > drawn && rows.iter().any(trailing_text) && !rows.iter().any(keeps_edge) {
+        grid.pop();
+        grid.push(margin);
+    }
+    // The edge the regions drew is the last column edge when the margin took its place.
+    let edge = |at: u32| grid.binary_search(&at).ok().or_else(|| (at == drawn).then(|| grid.len() - 1));
     let end = *grid.last()? as f32;
     let scale = (page_width / end).min(1.0);
     let make_cell = |blocks: Blocks, span: usize| {
@@ -147,16 +212,9 @@ fn table(blocks: &Blocks, rows: &[Vec<Positioned<'_>>], edges: &BTreeSet<u32>, p
         let mut cursor = 0;
         let mut cells = Vec::new();
         for (index, item) in row.iter().enumerate() {
-            let first = grid.binary_search(&item.bounds.left).ok()?;
+            let first = edge(item.bounds.left)?;
             let content = blocks.get(item.placement.blocks.clone())?.to_vec();
-            let last = if index + 1 == row.len()
-                && item.placement.region.child(1, "text").is_some()
-                && content.iter().all(|block| block.as_para().is_some_and(|p| !matches!(p.props.align, Some(Align::Right | Align::Center))))
-            {
-                grid.len() - 1
-            } else {
-                grid.binary_search(&end_of_cell(row, index, item)).ok()?
-            };
+            let last = if index + 1 == row.len() && grows(blocks, item) { grid.len() - 1 } else { edge(end_of_cell(blocks, row, index, item))? };
             if first > cursor {
                 cells.push(make_cell(Vec::new(), first - cursor));
             }
@@ -198,6 +256,8 @@ pub(super) fn arrange(blocks: &Blocks, placed: &[Placed<'_>], page_width: f32) -
     while let Some(first) = placed.get(at) {
         let mut rows = Vec::new();
         let mut edges = BTreeSet::new();
+        // The right edge of the widest row: where the table ends.
+        let mut far = 0;
         let mut next = at;
         while let Some(head) = placed.get(next).filter(|head| std::ptr::eq(head.container, first.container)) {
             let Some(head_bounds) = bounds(head.region) else { break };
@@ -219,14 +279,26 @@ pub(super) fn arrange(blocks: &Blocks, placed: &[Placed<'_>], page_width: f32) -
             if row.len() < 2 || rows.len() == wordcraft_doc::table::MAX_ROWS {
                 break;
             }
-            let combined: BTreeSet<_> = edges.iter().copied().chain(column_edges(&row)).collect();
-            if combined.len() > wordcraft_doc::table::MAX_COLS + 1 {
+            snap(&mut row, &edges);
+            // A row whose regions start elsewhere than the rows before it begins a table of its
+            // own: in one table each would span the other's columns, and a column edge dragged in
+            // one row would not be an edge of the next.
+            if rows
+                .first()
+                .is_some_and(|first: &Vec<Positioned<'_>>| !first.iter().map(|cell| cell.bounds.left).eq(row.iter().map(|cell| cell.bounds.left)))
+            {
                 break;
             }
+            let combined: BTreeSet<_> = edges.iter().copied().chain(column_edges(blocks, &row)).collect();
+            if combined.len() > wordcraft_doc::table::MAX_COLS {
+                break;
+            }
+            far = far.max(row.last().map_or(0, |cell| cell.bounds.right));
             next += row.len();
             rows.push(row);
             edges = combined;
         }
+        edges.insert(far);
         if !rows.is_empty()
             && let Some(table) = table(blocks, &rows, &edges, page_width)
         {

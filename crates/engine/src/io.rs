@@ -4,6 +4,7 @@ use wordcraft_doc::Document;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod safe_save;
+mod worksheet_fit;
 
 /// Formats WordCraft opens.
 pub const OPEN_EXTS: &[&str] = &[
@@ -264,6 +265,9 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
         },
     };
     opened(&mut doc);
+    if matches!(ext.as_str(), "xmcd" | "mcdx") {
+        worksheet_fit::fit(&mut doc);
+    }
     Ok((doc, false))
 }
 
@@ -503,6 +507,7 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
         let files = LocalImages::with_limits(path.parent().unwrap_or(std::path::Path::new("")), 4 << 20, 32 << 20);
         let mut doc = wordcraft_formats::import_xmcd_with_links(&bytes, &region_page(region), &|relative| files.load(relative))?;
         opened(&mut doc);
+        worksheet_fit::fit(&mut doc);
         return Ok((doc, false));
     }
     if matches!(ext_of(&name).as_str(), "html" | "htm" | "xhtml") {
